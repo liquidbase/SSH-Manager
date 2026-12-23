@@ -9,6 +9,7 @@ Die Verbindungen stehen in deiner normalen `~/.ssh/config`. Alles, was du in der
 - Verbindungen anlegen, bearbeiten und löschen
 - SSH-Key je Verbindung auswählen
 - Mehrere Sitzungen gleichzeitig in Tabs, auch mehrere zum selben Server
+- Dateien per SCP hochladen, ohne sich erneut anzumelden
 - Rückfrage, bevor eine offene Verbindung getrennt wird
 - Liest auch per `Include` eingebundene Konfigurationsdateien
 
@@ -47,8 +48,9 @@ Das Programm liegt danach unter `~/.cargo/bin/ssh-manager`. Zum Ausprobieren ohn
 | Verbinden | Verbindung in der Liste anklicken |
 | Bearbeiten oder löschen | Stift-Symbol neben der Verbindung |
 | Weiteren Tab öffnen | „+“ in der Tab-Leiste, bei nur einem Tab der Knopf oben rechts |
+| Dateien hochladen | Pfeil-Symbol (Senden) oben rechts, bei offener Verbindung |
 | Nach dem Verbindungsende neu verbinden | Verbindung in der Liste erneut anklicken |
-| Liste neu laden | Pfeil-Symbol oben links |
+| Liste neu laden | Kreispfeil oben links |
 
 Die Tab-Leiste erscheint, sobald mehr als ein Tab offen ist.
 
@@ -58,6 +60,18 @@ Die Tab-Leiste erscheint, sobald mehr als ein Tab offen ist.
 | Strg+Umschalt+T | Weiterer Tab zur aktuellen Verbindung |
 | Strg+Umschalt+W | Tab schließen |
 | Strg+Umschalt+C / Strg+Umschalt+V | Kopieren / Einfügen |
+
+## Dateien hochladen
+
+1. Im gewünschten Tab anmelden und oben rechts auf das Senden-Symbol klicken.
+2. Eine oder mehrere Dateien auswählen.
+3. Zielordner auf dem Server angeben, zum Beispiel `/var/www` oder `~/backup`. Bleibt das Feld leer, landen die Dateien im Home-Verzeichnis.
+
+Gibt es eine Datei dort schon, fragt die App vor dem Überschreiben nach. Das Terminal bleibt währenddessen benutzbar.
+
+Eine Datei erscheint erst am Ziel, wenn sie vollständig übertragen ist. Bei einem Abbruch oder Verbindungsverlust wird die unvollständige Datei auf dem Server gelöscht, und eine vorhandene ältere Fassung bleibt unverändert. Während des Uploads braucht der Zielordner deshalb Platz für beide Fassungen.
+
+Die App spricht das SCP-Protokoll selbst und nutzt die bereits angemeldete Verbindung des Tabs. Auf dem Server muss `scp` installiert sein. Geschrieben wird mit den Rechten des angemeldeten Benutzers, `sudo` im Terminal ändert daran nichts.
 
 ## SSH-Keys
 
@@ -93,6 +107,8 @@ Host webserver
 - Muster wie `Host *` erscheinen nicht in der Liste, `ssh` wendet sie aber an.
 - Die App erkennt nicht, ob auf dem Server noch etwas läuft. Sie fragt deshalb bei jeder offenen Verbindung nach.
 - Bricht die Verbindung ab, können laufende Befehle auf dem Server enden. Starte lange Vorgänge wie Updates am besten in `tmux`.
+- Hochladen lassen sich nur Dateien, keine ganzen Ordner. Herunterladen geht noch nicht.
+- Stürzt der Server während eines Uploads ab, kann im Zielordner ein versteckter Ordner `.ssh-manager-…` zurückbleiben. Er kann gelöscht werden.
 
 ## Entwicklung
 
@@ -102,7 +118,8 @@ cargo clippy
 ```
 
 - `src/main.rs`: Oberfläche, Tabs und Terminals
-- `src/ssh_config.rs`: Lesen und Schreiben der SSH-Konfiguration, mit Tests
+- `src/ssh_config.rs`: Lesen und Schreiben der SSH-Konfiguration
+- `src/upload.rs`: Hochladen über das SCP-Protokoll (die Tests brauchen `scp`)
 
 Fehler und Vorschläge gern als [Issue](https://github.com/liquidbase/SSH-Manager/issues) melden.
 

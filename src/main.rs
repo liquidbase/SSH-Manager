@@ -1,9 +1,14 @@
 mod ssh_config;
+mod upload;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use ssh_config::Host;
@@ -19,6 +24,8 @@ struct Session {
     /// Unterscheidet mehrere Tabs derselben Verbindung.
     number: usize,
     label: gtk::Label,
+    /// Socket, über den Uploads die angemeldete Verbindung mitbenutzen.
+    control_path: PathBuf,
     terminal: vte::Terminal,
     page: gtk::ScrolledWindow,
     running: Cell<bool>,
@@ -34,7 +41,10 @@ struct App {
     header_new_tab: gtk::MenuButton,
     /// Auswahl der Verbindungen für einen neuen Tab.
     host_menu: gio::Menu,
+    upload: gtk::Button,
     ssh_dir: PathBuf,
+    control_dir: PathBuf,
+    session_count: Cell<usize>,
     hosts: RefCell<Vec<Host>>,
     /// Statussymbole der Listeneinträge, je Verbindungsname.
     icons: RefCell<HashMap<String, gtk::Image>>,
@@ -120,6 +130,13 @@ fn build_window(application: &gtk::Application) {
     header.pack_start(&reload);
     let header_new_tab = new_tab_button("tab-new-symbolic", &host_menu);
     header.pack_end(&header_new_tab);
+    let upload = gtk::Button::builder()
+        .icon_name("document-send-symbolic")
+        .tooltip_text("Dateien hochladen")
+        .focus_on_click(false) // sonst löst die Leertaste ihn später erneut aus
+        .sensitive(false)
+        .build();
+    header.pack_end(&upload);
 
     let window = gtk::ApplicationWindow::builder()
         .application(application)
@@ -137,7 +154,10 @@ fn build_window(application: &gtk::Application) {
         tabs,
         header_new_tab,
         host_menu,
+        upload,
         ssh_dir: glib::home_dir().join(".ssh"),
+        control_dir: glib::user_runtime_dir().join("ssh-manager"),
+        session_count: Cell::new(0),
         hosts: RefCell::default(),
         icons: RefCell::default(),
         sessions: RefCell::default(),
@@ -156,6 +176,10 @@ fn build_window(application: &gtk::Application) {
         move |_| app.reload()
     });
 
+    app.upload.connect_clicked({
+        let app = app.clone();
+        move |_| app.choose_uploads()
+    });
     let new_tab = gio::SimpleAction::new("new-tab", Some(glib::VariantTy::STRING));
     new_tab.connect_activate({
         let app = app.clone();
@@ -253,7 +277,10 @@ impl App {
         self.list.select_row(row.as_ref());
     }
 
+    /// Aktualisiert, was vom Zustand der Sitzungen abhängt.
     fn update_icon(&self, alias: &str) {
+        self.upload
+            .set_sensitive(self.current().is_some_and(|s| s.running.get()));
         let running = self
             .sessions
             .borrow()
@@ -381,6 +408,7 @@ impl App {
             return;
         };
         self.select_host(&session.alias.borrow());
+        self.upload.set_sensitive(session.running.get());
         self.window
             .set_title(Some(&format!("{} – SSH-Manager", session.title())));
         // Erst nach dem Umschalten ist das Terminal sichtbar und fokussierbar.
@@ -488,6 +516,7 @@ impl App {
         let session = Rc::new(Session {
             alias: RefCell::new(alias.to_string()),
             number: self.free_number(alias),
+            control_path: self.new_control_path(),
             label,
             terminal,
             page,
@@ -511,6 +540,13 @@ impl App {
         session
     }
 
+    fn new_control_path(&self) -> PathBuf {
+        let count = self.session_count.get() + 1;
+        self.session_count.set(count);
+        self.control_dir
+            .join(format!("{}-{count}", std::process::id()))
+    }
+
     fn set_stopped(&self, terminal: &vte::Terminal) {
         let session = self
             .sessions
@@ -531,12 +567,28 @@ impl App {
         self.update_icon(&alias);
         session.terminal.reset(true, false);
 
+        let mut command = vec!["ssh"];
+        let control_path = upload::control_path_option(&session.control_path);
+        // Nur der eigene Benutzer darf an die Sockets. Klappt das Anlegen nicht,
+        // funktioniert das Terminal trotzdem, nur das Hochladen nicht.
+        let created = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.control_dir);
+        if created.is_ok() {
+            // Rest einer abgestürzten Sitzung mit derselben Prozessnummer.
+            let _ = fs::remove_file(&session.control_path);
+            command.extend(["-o", "ControlMaster=yes", "-o", "ControlPersist=no"]);
+            command.extend(["-o", &control_path]);
+        }
+        command.extend(["--", &alias]);
+
         let app = Rc::downgrade(self);
         let terminal = session.terminal.clone();
         session.terminal.spawn_async(
             vte::PtyFlags::DEFAULT,
             None,
-            &["ssh", "--", &alias],
+            &command,
             &[],
             glib::SpawnFlags::SEARCH_PATH,
             || {},
@@ -551,6 +603,42 @@ impl App {
                 }
             },
         );
+    }
+
+    /// Fragt nach den Dateien und öffnet dann den Upload-Dialog.
+    fn choose_uploads(self: &Rc<Self>) {
+        let Some(session) = self.current().filter(|s| s.running.get()) else {
+            return;
+        };
+        if !session.control_path.exists() {
+            gtk::AlertDialog::builder()
+                .modal(true)
+                .message("Noch nicht verbunden")
+                .detail("Bitte zuerst im Terminal die Anmeldung abschließen.")
+                .build()
+                .show(Some(&self.window));
+            return;
+        }
+        let target = upload::Target {
+            alias: session.alias.borrow().clone(),
+            control_path: session.control_path.clone(),
+        };
+        let title = session.title();
+        let window = self.window.clone();
+        gtk::FileDialog::builder()
+            .title(format!("Dateien für „{title}“ auswählen"))
+            .accept_label("Auswählen")
+            .build()
+            .open_multiple(Some(&self.window), gio::Cancellable::NONE, move |result| {
+                let Ok(list) = result else { return }; // abgebrochen
+                let files: Vec<PathBuf> = list
+                    .iter::<gio::File>()
+                    .filter_map(|file| file.ok()?.path())
+                    .collect();
+                if !files.is_empty() {
+                    show_upload_dialog(&window, &title, target, files);
+                }
+            });
     }
 
     /// Dialog zum Anlegen oder, wenn `existing` gesetzt ist, zum Bearbeiten.
@@ -730,6 +818,217 @@ impl App {
         self.reload();
         Ok(())
     }
+}
+
+/// Fragt den Zielordner ab und zeigt den Fortschritt. Das Fenster ist nicht
+/// modal, damit das Terminal während des Hochladens benutzbar bleibt.
+fn show_upload_dialog(
+    parent: &gtk::ApplicationWindow,
+    title: &str,
+    target: upload::Target,
+    files: Vec<PathBuf>,
+) {
+    let total: u64 = files
+        .iter()
+        .filter_map(|f| Some(fs::metadata(f).ok()?.len()))
+        .sum();
+    let text = |text: &str| {
+        gtk::Label::builder()
+            .label(text)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .build()
+    };
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .margin_top(18)
+        .margin_bottom(18)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+    content.append(&text(&format!(
+        "{} ({})",
+        summarize(&files),
+        glib::format_size(total)
+    )));
+    let dir = gtk::Entry::builder()
+        .placeholder_text("Zielordner auf dem Server, leer = Home-Verzeichnis")
+        .activates_default(true)
+        .build();
+    content.append(&dir);
+    let progress = gtk::ProgressBar::builder().visible(false).build();
+    content.append(&progress);
+    let status = text("");
+    status.set_visible(false);
+    content.append(&status);
+
+    let cancel = gtk::Button::with_label("Abbrechen");
+    let start = gtk::Button::builder()
+        .label("Hochladen")
+        .css_classes(["suggested-action"])
+        .build();
+    let header = gtk::HeaderBar::builder().show_title_buttons(false).build();
+    header.pack_start(&cancel);
+    header.pack_end(&start);
+    let dialog = gtk::Window::builder()
+        .title(format!("Hochladen auf „{title}“"))
+        .transient_for(parent)
+        .default_width(480)
+        .titlebar(&header)
+        .child(&content)
+        .default_widget(&start)
+        .build();
+
+    // Gesetzt, solange etwas läuft.
+    let running: Rc<RefCell<Option<Arc<upload::Job>>>> = Rc::default();
+    cancel.connect_clicked({
+        let dialog = dialog.downgrade();
+        let running = running.clone();
+        move |_| match (&*running.borrow(), dialog.upgrade()) {
+            // Fenster offen lassen, damit das Ergebnis lesbar bleibt.
+            (Some(job), _) => job.cancel(),
+            (None, Some(dialog)) => dialog.close(),
+            _ => {}
+        }
+    });
+    dialog.connect_close_request({
+        let running = running.clone();
+        move |_| {
+            if let Some(job) = &*running.borrow() {
+                job.cancel();
+            }
+            glib::Propagation::Proceed
+        }
+    });
+
+    start.connect_clicked({
+        let dialog = dialog.downgrade();
+        let files = Arc::new(files);
+        move |start| {
+            let Some(dialog) = dialog.upgrade() else { return };
+            let job = Arc::new(upload::Job::default());
+            running.replace(Some(job.clone()));
+            start.set_sensitive(false);
+            dir.set_sensitive(false);
+            cancel.set_label("Abbrechen");
+            status.remove_css_class("error");
+            status.set_label("Zielordner wird geprüft …");
+            status.set_visible(true);
+            progress.set_fraction(0.0);
+            progress.set_visible(true);
+
+            glib::timeout_add_local(Duration::from_millis(100), {
+                let (job, running) = (job.clone(), running.clone());
+                let (status, progress) = (status.clone(), progress.clone());
+                move || {
+                    if !running.borrow().as_ref().is_some_and(|r| Arc::ptr_eq(r, &job)) {
+                        return glib::ControlFlow::Break;
+                    }
+                    let name = job.current();
+                    if job.is_cancelled() {
+                        status.set_label("Wird abgebrochen, der Server räumt auf …");
+                    } else if !name.is_empty() {
+                        let sent = job.sent();
+                        progress.set_fraction(sent as f64 / total.max(1) as f64);
+                        status.set_label(&format!(
+                            "{name}: {} von {}",
+                            glib::format_size(sent),
+                            glib::format_size(total)
+                        ));
+                    }
+                    glib::ControlFlow::Continue
+                }
+            });
+
+            let path = dir.text().trim().to_string();
+            let (target, files, running) = (target.clone(), files.clone(), running.clone());
+            let (start, dir, cancel) = (start.clone(), dir.clone(), cancel.clone());
+            let (status, progress) = (status.clone(), progress.clone());
+            glib::spawn_future_local(async move {
+                let result = upload_files(&dialog, target, path, files.clone(), job).await;
+                running.replace(None);
+                cancel.set_label("Schließen");
+                match result {
+                    Ok(true) => {
+                        progress.set_fraction(1.0);
+                        status.set_label(&format!("Hochgeladen: {}", summarize(&files)));
+                        start.set_visible(false);
+                        cancel.grab_focus();
+                    }
+                    Ok(false) => {
+                        progress.set_visible(false);
+                        status.set_label("Nichts hochgeladen.");
+                        start.set_sensitive(true);
+                        dir.set_sensitive(true);
+                    }
+                    Err(message) => {
+                        progress.set_visible(false);
+                        status.add_css_class("error");
+                        status.set_label(&message);
+                        start.set_sensitive(true);
+                        dir.set_sensitive(true);
+                    }
+                }
+            });
+        }
+    });
+    dialog.present();
+}
+
+/// Lädt hoch und fragt vorher, falls Dateien überschrieben würden. `Ok(false)`
+/// bedeutet, dass das Überschreiben abgelehnt wurde.
+async fn upload_files(
+    dialog: &gtk::Window,
+    target: upload::Target,
+    dir: String,
+    files: Arc<Vec<PathBuf>>,
+    job: Arc<upload::Job>,
+) -> Result<bool, String> {
+    let crashed = |_| "Interner Fehler beim Hochladen.".to_string();
+    let existing = gio::spawn_blocking({
+        let (target, dir, files, job) = (target.clone(), dir.clone(), files.clone(), job.clone());
+        move || target.existing(&dir, &files, &job)
+    })
+    .await
+    .map_err(crashed)??;
+
+    if !existing.is_empty() {
+        let names: Vec<PathBuf> = existing.iter().map(PathBuf::from).collect();
+        let answer = gtk::AlertDialog::builder()
+            .modal(true)
+            .message("Vorhandene Dateien überschreiben?")
+            .detail(format!("Im Zielordner gibt es bereits: {}", summarize(&names)))
+            .buttons(["Abbrechen", "Überschreiben"])
+            .cancel_button(0)
+            .default_button(0)
+            .build()
+            .choose_future(Some(dialog))
+            .await;
+        if answer != Ok(1) {
+            return Ok(false);
+        }
+    }
+    gio::spawn_blocking(move || target.send(&dir, &files, &job))
+        .await
+        .map_err(crashed)??;
+    Ok(true)
+}
+
+/// Dateinamen als kurze Aufzählung.
+fn summarize(files: &[PathBuf]) -> String {
+    const SHOWN: usize = 5;
+    let mut text = files
+        .iter()
+        .take(SHOWN)
+        .map(|f| f.file_name().unwrap_or_default().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > SHOWN {
+        text += &format!(" und {} weitere", files.len() - SHOWN);
+    }
+    text
 }
 
 /// Rückfrage vor einer Aktion. Enter und Escape brechen ab.
