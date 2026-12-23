@@ -20,6 +20,8 @@ use vte::prelude::*;
 const APP_ID: &str = "local.ssh_manager.SshManager";
 const DEFAULT_WIDTH: i32 = 1200;
 const DEFAULT_HEIGHT: i32 = 750;
+/// Anteil der Verbindungsliste an der Fensterbreite, knapp 15 %.
+const SIDEBAR_SHARE: f64 = 257.0 / 1739.0;
 
 /// Eine SSH-Sitzung, dargestellt als ein Tab.
 struct Session {
@@ -158,8 +160,8 @@ fn build_window(application: &gtk::Application) {
     tabs.set_action_widget(&new_tab_button("list-add-symbolic", &host_menu), gtk::PackType::End);
     stack.add_child(&tabs);
 
-    // Beide Seiten wachsen mit, dadurch bleibt das Verhältnis 1/4 zu 3/4 beim
-    // Ändern der Fenstergröße erhalten. Der Trenner ist verschiebbar.
+    // Beide Seiten wachsen mit, dadurch bleibt ihr Verhältnis beim Ändern der
+    // Fenstergröße erhalten. Der Trenner ist verschiebbar.
     let paned = gtk::Paned::builder()
         .start_child(&sidebar)
         .end_child(&stack)
@@ -167,7 +169,7 @@ fn build_window(application: &gtk::Application) {
         .resize_end_child(true)
         .shrink_start_child(false)
         .shrink_end_child(false)
-        .position(DEFAULT_WIDTH / 4)
+        .position((f64::from(DEFAULT_WIDTH) * SIDEBAR_SHARE).round() as i32)
         .build();
 
     let add = gtk::Button::builder()
@@ -1480,6 +1482,9 @@ impl NameDialog {
 fn drop_zone(text: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)
+        // Umbrechen, sonst drückt der Text eine schmale Liste breiter.
+        .wrap(true)
+        .justify(gtk::Justification::Center)
         .margin_top(3)
         .margin_bottom(6)
         .margin_start(6)
