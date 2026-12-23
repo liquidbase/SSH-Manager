@@ -2,6 +2,10 @@
 name = "ssh-manager"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.92"
+description = "Grafischer SSH-Manager mit Terminal-Tabs auf Basis von GTK4 und VTE"
+license = "GPL-3.0-only"
+repository = "https://github.com/liquidbase/SSH-Manager"
 
 [dependencies]
 glob = "0.3"
