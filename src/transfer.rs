@@ -100,7 +100,7 @@ pub struct Entry {
 /// Eine angemeldete Verbindung, über die übertragen wird.
 #[derive(Clone)]
 pub struct Target {
-    pub alias: String,
+    pub destination: String,
     /// Verbindungsdaten, falls sie nicht aus `~/.ssh/config` stammen.
     pub options: Vec<String>,
     pub control_path: PathBuf,
@@ -118,7 +118,7 @@ impl Target {
             .args(["-o", "ControlMaster=no", "-o", "BatchMode=yes"])
             .args(["-o", "RemoteCommand=none", "-o", "ClearAllForwardings=yes"])
             .args(&self.options)
-            .args(["--", &self.alias, script]);
+            .args(["--", &self.destination, script]);
         command
     }
 

@@ -26,9 +26,13 @@ const SIDEBAR_SHARE: f64 = 257.0 / 1739.0;
 
 /// Eine SSH-Sitzung, dargestellt als ein Tab.
 struct Session {
-    alias: RefCell<String>,
-    /// Unterscheidet mehrere Tabs derselben Verbindung.
-    number: usize,
+    /// Kennung der Verbindung.
+    id: RefCell<String>,
+    name: RefCell<String>,
+    /// Unterscheidet mehrere Tabs mit demselben Namen.
+    number: Cell<usize>,
+    /// Optionen und Ziel, mit denen `ssh` zuletzt gestartet wurde.
+    target: RefCell<Option<(Vec<String>, String)>>,
     label: gtk::Label,
     /// Socket, über den Uploads die angemeldete Verbindung mitbenutzen.
     control_path: PathBuf,
@@ -41,6 +45,7 @@ struct Session {
 #[derive(Clone)]
 enum Row {
     Group(String),
+    /// Kennung der Verbindung.
     Connection(String),
 }
 
@@ -75,9 +80,9 @@ struct App {
     /// Ablageflächen unter der Liste, nur während des Ziehens sichtbar.
     new_group_zone: gtk::Label,
     ungroup_zone: gtk::Label,
-    /// Name der abgelegten Verbindung und ihr Ziel, bis das Ziehen endet.
+    /// Kennung der abgelegten Verbindung und ihr Ziel, bis das Ziehen endet.
     dropped: RefCell<Option<(String, DropGoal)>>,
-    /// Statussymbole der Listeneinträge, je Verbindungsname.
+    /// Statussymbole der Listeneinträge, je Kennung.
     icons: RefCell<HashMap<String, gtk::Image>>,
     /// Alle offenen Tabs in der Reihenfolge, in der sie geöffnet wurden.
     sessions: RefCell<Vec<Rc<Session>>>,
@@ -298,9 +303,9 @@ fn build_window(application: &gtk::Application) {
     let new_tab = gio::SimpleAction::new("new-tab", Some(glib::VariantTy::STRING));
     new_tab.connect_activate({
         let app = app.clone();
-        move |_, alias| {
-            if let Some(alias) = alias.and_then(|a| a.str()) {
-                app.open_tab(alias);
+        move |_, id| {
+            if let Some(id) = id.and_then(|id| id.str()) {
+                app.open_tab(id);
             }
         }
     });
@@ -321,9 +326,9 @@ fn build_window(application: &gtk::Application) {
 
 impl Session {
     fn title(&self) -> String {
-        match self.number {
-            1 => self.alias.borrow().clone(),
-            n => format!("{} ({n})", self.alias.borrow()),
+        match self.number.get() {
+            1 => self.name.borrow().clone(),
+            n => format!("{} ({n})", self.name.borrow()),
         }
     }
 
@@ -342,10 +347,15 @@ impl App {
         for (group, members) in store::grouped(&connections, "") {
             let section = gio::Menu::new();
             for connection in members {
-                let alias = &connection.host.alias;
+                let name = &connection.host.alias;
+                let label = match connections.iter().filter(|c| c.host.alias == *name).count() {
+                    1 => name.clone(),
+                    _ => format!("{name} – {}", connection.host.address()),
+                };
                 // Ein einzelner Unterstrich würde ein Tastenkürzel markieren.
-                let item = gio::MenuItem::new(Some(&alias.replace('_', "__")), None);
-                item.set_action_and_target_value(Some("win.new-tab"), Some(&alias.to_variant()));
+                let item = gio::MenuItem::new(Some(&label.replace('_', "__")), None);
+                let id = connection.id.to_variant();
+                item.set_action_and_target_value(Some("win.new-tab"), Some(&id));
                 section.append_item(&item);
             }
             let title = Some(group).filter(|g| !g.is_empty());
@@ -412,15 +422,15 @@ impl App {
                 self.make_draggable(&row, connection);
                 self.accept_connections(&row, DropGoal::Group(group.to_string()));
                 self.list.append(&row);
-                let alias = &connection.host.alias;
-                rows.push(Row::Connection(alias.clone()));
-                self.icons.borrow_mut().insert(alias.clone(), icon);
-                self.update_icon(alias);
+                let id = &connection.id;
+                rows.push(Row::Connection(id.clone()));
+                self.icons.borrow_mut().insert(id.clone(), icon);
+                self.update_icon(id);
             }
         }
         self.rows.replace(rows);
         if let Some(session) = self.current() {
-            self.select_host(&session.alias.borrow());
+            self.select_host(&session.id.borrow());
         }
     }
 
@@ -475,8 +485,8 @@ impl App {
         let source = gtk::DragSource::builder()
             .actions(gdk::DragAction::MOVE)
             .build();
-        // Eigener Typ statt Text, sonst nähme das Terminal den Namen als Eingabe an.
-        let content = glib::BoxedAnyObject::new(connection.host.alias.clone());
+        // Eigener Typ statt Text, sonst nähme das Terminal ihn als Eingabe an.
+        let content = glib::BoxedAnyObject::new(connection.id.clone());
         source.set_content(Some(&gdk::ContentProvider::for_value(&content.to_value())));
         source.connect_drag_begin({
             let app = Rc::downgrade(self);
@@ -502,12 +512,12 @@ impl App {
                     app.ungroup_zone.set_visible(false);
                     let dropped = app.dropped.take();
                     match dropped {
-                        Some((alias, DropGoal::Group(group))) => {
-                            if let Err(e) = app.move_to_group(&alias, &group) {
+                        Some((id, DropGoal::Group(group))) => {
+                            if let Err(e) = app.move_to_group(&id, &group) {
                                 app.show_error("Verschieben fehlgeschlagen", &e);
                             }
                         }
-                        Some((alias, DropGoal::NewGroup)) => app.show_new_group_dialog(&alias),
+                        Some((id, DropGoal::NewGroup)) => app.show_new_group_dialog(&id),
                         None => {}
                     }
                 });
@@ -525,23 +535,19 @@ impl App {
             else {
                 return false;
             };
-            let Ok(alias) = content.try_borrow::<String>() else {
+            let Ok(id) = content.try_borrow::<String>() else {
                 return false;
             };
-            app.dropped.replace(Some((alias.clone(), goal.clone())));
+            app.dropped.replace(Some((id.clone(), goal.clone())));
             true
         });
         widget.add_controller(target);
     }
 
     /// Ordnet eine Verbindung einer Gruppe zu, leer entfernt sie aus ihrer.
-    fn move_to_group(self: &Rc<Self>, alias: &str, group: &str) -> Result<(), String> {
+    fn move_to_group(self: &Rc<Self>, id: &str, group: &str) -> Result<(), String> {
         check_group(group)?;
-        let old = {
-            let connections = self.connections.borrow();
-            connections.iter().find(|c| c.host.alias == alias).cloned()
-        };
-        let Some(old) = old.filter(|c| c.group != group) else {
+        let Some(old) = self.connection(id).filter(|c| c.group != group) else {
             return Ok(());
         };
         let new = Connection {
@@ -556,7 +562,7 @@ impl App {
     fn activate_row(self: &Rc<Self>, index: usize) {
         let row = self.rows.borrow().get(index).cloned();
         match row {
-            Some(Row::Connection(alias)) => self.open(&alias),
+            Some(Row::Connection(id)) => self.open(&id),
             // Während der Suche ist alles ausgeklappt.
             Some(Row::Group(group)) if self.search.text().trim().is_empty() => {
                 self.change_settings(&|settings| {
@@ -581,12 +587,12 @@ impl App {
         // Die Liste folgt der Eingabe verzögert, ein schnelles Enter träfe sonst die alte.
         self.rebuild_list();
         let first = self.rows.borrow().iter().find_map(|row| match row {
-            Row::Connection(alias) => Some(alias.clone()),
+            Row::Connection(id) => Some(id.clone()),
             Row::Group(_) => None,
         });
-        if let Some(alias) = first {
+        if let Some(id) = first {
             self.search.set_text("");
-            self.open(&alias);
+            self.open(&id);
         }
     }
 
@@ -608,35 +614,31 @@ impl App {
         settings::show(&self.window, &current, move |change| app.change_settings(change));
     }
 
-    fn ssh_options(&self, alias: &str) -> Vec<String> {
+    fn connection(&self, id: &str) -> Option<Connection> {
         let connections = self.connections.borrow();
-        connections
-            .iter()
-            .find(|c| c.host.alias == alias)
-            .map(Connection::ssh_options)
-            .unwrap_or_default()
+        connections.iter().find(|c| c.id == id).cloned()
     }
 
-    fn select_host(&self, alias: &str) {
+    fn select_host(&self, id: &str) {
         let index = self
             .rows
             .borrow()
             .iter()
-            .position(|row| matches!(row, Row::Connection(a) if a == alias));
+            .position(|row| matches!(row, Row::Connection(a) if a == id));
         let row = index.and_then(|i| self.list.row_at_index(i as i32));
         self.list.select_row(row.as_ref());
     }
 
     /// Aktualisiert, was vom Zustand der Sitzungen abhängt.
-    fn update_icon(&self, alias: &str) {
+    fn update_icon(&self, id: &str) {
         self.transfer_button
             .set_sensitive(self.current().is_some_and(|s| s.running.get()));
         let running = self
             .sessions
             .borrow()
             .iter()
-            .any(|s| *s.alias.borrow() == alias && s.running.get());
-        if let Some(icon) = self.icons.borrow().get(alias) {
+            .any(|s| *s.id.borrow() == id && s.running.get());
+        if let Some(icon) = self.icons.borrow().get(id) {
             icon.set_css_classes(&[if running { "success" } else { "dim-label" }]);
             icon.set_tooltip_text(Some(if running { "Sitzung offen" } else { "Keine Sitzung" }));
         }
@@ -656,14 +658,14 @@ impl App {
 
     /// Klick auf eine Verbindung: zeigt ihren Tab, öffnet einen, falls es noch
     /// keinen gibt, und verbindet neu, falls die Sitzung beendet ist.
-    fn open(self: &Rc<Self>, alias: &str) {
-        let matches = |s: &Rc<Session>| *s.alias.borrow() == alias;
+    fn open(self: &Rc<Self>, id: &str) {
+        let matches = |s: &Rc<Session>| *s.id.borrow() == id;
         let existing = self
             .current()
             .filter(matches)
             .or_else(|| self.sessions.borrow().iter().find(|s| matches(s)).cloned());
         let Some(session) = existing else {
-            self.open_tab(alias);
+            self.open_tab(id);
             return;
         };
         if !session.running.get() {
@@ -674,8 +676,10 @@ impl App {
     }
 
     /// Öffnet immer einen neuen Tab, auch wenn die Verbindung schon offen ist.
-    fn open_tab(self: &Rc<Self>, alias: &str) {
-        let session = self.create_session(alias);
+    fn open_tab(self: &Rc<Self>, id: &str) {
+        // Fehlt sie, wurde die Verbindung gelöscht, während ihr Tab offen war.
+        let Some(connection) = self.connection(id) else { return };
+        let session = self.create_session(&connection);
         self.connect(&session);
         self.tabs.set_current_page(self.tabs.page_num(&session.page));
     }
@@ -730,7 +734,7 @@ impl App {
         self.sessions.borrow_mut().retain(|s| s.page != session.page);
         // Mit dem Terminal schließt sich das PTY, dadurch beendet sich ssh.
         self.tabs.remove_page(self.tabs.page_num(&session.page));
-        self.update_icon(&session.alias.borrow());
+        self.update_icon(&session.id.borrow());
         self.update_tab_bar();
     }
 
@@ -754,7 +758,7 @@ impl App {
         let Some(session) = self.session_for(page) else {
             return;
         };
-        self.select_host(&session.alias.borrow());
+        self.select_host(&session.id.borrow());
         self.transfer_button.set_sensitive(session.running.get());
         self.window
             .set_title(Some(&format!("{} – SSH-Manager", session.title())));
@@ -765,20 +769,26 @@ impl App {
         });
     }
 
-    fn free_number(&self, alias: &str) -> usize {
+    fn free_number(&self, name: &str) -> usize {
         let sessions = self.sessions.borrow();
         let used = |n: usize| {
             sessions
                 .iter()
-                .any(|s| *s.alias.borrow() == alias && s.number == n)
+                .any(|s| *s.name.borrow() == name && s.number.get() == n)
         };
         (1..).find(|n| !used(*n)).unwrap_or(1)
     }
 
-    fn rename_sessions(&self, old: &str, new: &str) {
+    /// Ordnet offene Tabs der geänderten Verbindung zu.
+    fn update_sessions(&self, old_id: &str, id: &str, name: &str) {
         for session in self.sessions.borrow().iter() {
-            if *session.alias.borrow() == old {
-                session.alias.replace(new.to_string());
+            if *session.id.borrow() != old_id {
+                continue;
+            }
+            session.id.replace(id.to_string());
+            if *session.name.borrow() != name {
+                session.number.set(self.free_number(name));
+                session.name.replace(name.to_string());
                 session.label.set_label(&session.title());
             }
         }
@@ -829,8 +839,8 @@ impl App {
                     app.tabs.set_current_page(Some((index + step) % count));
                 }
                 gdk::Key::t if shift => {
-                    let alias = session.alias.borrow().clone();
-                    app.open_tab(&alias);
+                    let id = session.id.borrow().clone();
+                    app.open_tab(&id);
                 }
                 gdk::Key::w if shift => app.request_close_tab(&session),
                 _ => return glib::Propagation::Proceed,
@@ -840,7 +850,7 @@ impl App {
         self.window.add_controller(keys);
     }
 
-    fn create_session(self: &Rc<Self>, alias: &str) -> Rc<Session> {
+    fn create_session(self: &Rc<Self>, connection: &Connection) -> Rc<Session> {
         let terminal = vte::Terminal::builder()
             .scrollback_lines(10_000)
             .hexpand(true)
@@ -878,8 +888,10 @@ impl App {
         tab.append(&close);
 
         let session = Rc::new(Session {
-            alias: RefCell::new(alias.to_string()),
-            number: self.free_number(alias),
+            id: RefCell::new(connection.id.clone()),
+            name: RefCell::new(connection.host.alias.clone()),
+            number: Cell::new(self.free_number(&connection.host.alias)),
+            target: RefCell::default(),
             control_path: self.new_control_path(),
             label,
             terminal,
@@ -922,14 +934,19 @@ impl App {
         // Fehlt die Sitzung, wurde ihr Tab bereits geschlossen.
         if let Some(session) = session {
             session.set_running(false);
-            self.update_icon(&session.alias.borrow());
+            self.update_icon(&session.id.borrow());
         }
     }
 
     fn connect(self: &Rc<Self>, session: &Session) {
-        let alias = session.alias.borrow().clone();
+        let id = session.id.borrow().clone();
+        if let Some(connection) = self.connection(&id) {
+            let destination = connection.destination().to_string();
+            session.target.replace(Some((connection.ssh_options(), destination)));
+        }
+        let Some((options, destination)) = session.target.borrow().clone() else { return };
         session.set_running(true);
-        self.update_icon(&alias);
+        self.update_icon(&id);
         session.terminal.reset(true, false);
 
         let mut command = vec!["ssh"];
@@ -946,9 +963,8 @@ impl App {
             command.extend(["-o", "ControlMaster=yes", "-o", "ControlPersist=no"]);
             command.extend(["-o", &control_path]);
         }
-        let options = self.ssh_options(&alias);
         command.extend(options.iter().map(String::as_str));
-        command.extend(["--", &alias]);
+        command.extend(["--", &destination]);
 
         let app = Rc::downgrade(self);
         let terminal = session.terminal.clone();
@@ -977,10 +993,14 @@ impl App {
     fn transfer_target(&self, session: &Session) -> Option<transfer::Target> {
         // Sonst bliebe der Fokus auf dem Menüknopf statt im Terminal.
         session.terminal.grab_focus();
-        if session.running.get() && session.control_path.exists() {
+        let target = session.target.borrow().clone();
+        if let Some((options, destination)) = target
+            && session.running.get()
+            && session.control_path.exists()
+        {
             return Some(transfer::Target {
-                alias: session.alias.borrow().clone(),
-                options: self.ssh_options(&session.alias.borrow()),
+                destination,
+                options,
                 control_path: session.control_path.clone(),
             });
         }
@@ -1196,6 +1216,8 @@ impl App {
                     Ok(port) => app.save_host(
                         existing.as_ref(),
                         &Connection {
+                            id: String::new(),
+                            ssh_alias: existing.as_ref().and_then(|c| c.ssh_alias.clone()),
                             host: Host {
                                 alias: text(&alias),
                                 hostname: optional(&hostname),
@@ -1273,14 +1295,17 @@ impl App {
         buttons.append(&delete);
         let alias = &connection.host.alias;
         let place = match connection.source {
-            Source::App if self.store.in_ssh_config(alias) => {
-                "Der Eintrag wird aus dem SSH-Manager entfernt. Der gleichnamige Eintrag in \
+            Source::App
+                if connection.ssh_alias.as_ref().is_some_and(|a| self.store.in_ssh_config(a)) =>
+            {
+                "Der Eintrag wird aus dem SSH-Manager entfernt. Der ursprüngliche Eintrag in \
                  ~/.ssh/config bleibt und erscheint danach wieder in der Liste."
             }
             Source::App => "Der Eintrag wird aus dem SSH-Manager entfernt.",
             Source::SshConfig => "Der Eintrag wird aus ~/.ssh/config entfernt.",
         };
-        let detail = format!("{place} SSH-Keys und bereits geöffnete Tabs bleiben bestehen.");
+        let address = connection.host.address();
+        let detail = format!("{address}\n\n{place} SSH-Keys und bereits geöffnete Tabs bleiben bestehen.");
         let message = format!("Verbindung „{alias}“ löschen?");
         let app = self.clone();
         let connection = connection.clone();
@@ -1311,12 +1336,18 @@ impl App {
         let app = self.clone();
         let mut own = connection.clone();
         own.source = Source::App;
+        own.ssh_alias = Some(own.host.alias.clone());
+        let old_id = connection.id.clone();
         own.host.hostname.get_or_insert(own.host.alias.clone());
         let dialog = dialog.downgrade();
         let error = error.clone();
         adopt.connect_clicked(move |_| {
             if let Some(dialog) = dialog.upgrade() {
-                app.finish_dialog(app.store.add(&own), &dialog, &error);
+                let result = app.store.add(&own);
+                if let Ok(id) = &result {
+                    app.update_sessions(&old_id, id, &own.host.alias);
+                }
+                app.finish_dialog(result.map(drop), &dialog, &error);
             }
         });
     }
@@ -1357,31 +1388,36 @@ impl App {
             }
         }
         check_group(&new.group)?;
-        let renamed = old_host.is_none_or(|o| o.alias != host.alias);
-        let (connections, _) = self.store.load();
-        if renamed && connections.iter().any(|c| c.host.alias == host.alias) {
-            return Err(format!("„{}“ gibt es bereits.", host.alias));
+        if new.source == Source::SshConfig && old_host.is_none_or(|o| o.alias != host.alias) {
+            if !ssh_config::is_alias(&host.alias) {
+                return Err("In ~/.ssh/config darf der Name keine Leer- oder Sonderzeichen \
+                            enthalten. Mit Speicherort „SSH-Manager“ ist das möglich."
+                    .into());
+            }
+            if self.store.in_ssh_config(&host.alias) {
+                return Err(format!("„{}“ gibt es in ~/.ssh/config bereits.", host.alias));
+            }
         }
         match old {
             Some(old) => {
-                self.store.update(old, new)?;
-                self.rename_sessions(&old.host.alias, &host.alias);
+                let id = self.store.update(old, new)?;
+                self.update_sessions(&old.id, &id, &host.alias);
             }
-            None => self.store.add(new)?,
+            None => drop(self.store.add(new)?),
         }
         self.reload();
         Ok(())
     }
 
-    fn show_new_group_dialog(self: &Rc<Self>, alias: &str) {
+    fn show_new_group_dialog(self: &Rc<Self>, id: &str) {
         let parts = NameDialog::new(&self.window, "Neue Gruppe", "");
         let app = self.clone();
-        let alias = alias.to_string();
+        let id = id.to_string();
         let (dialog, entry, error) = (parts.dialog.downgrade(), parts.entry, parts.error);
         parts.save.connect_clicked(move |_| {
             let name = entry.text().trim().to_string();
             if let Some(dialog) = dialog.upgrade().filter(|_| !name.is_empty()) {
-                app.finish_dialog(app.move_to_group(&alias, &name), &dialog, &error);
+                app.finish_dialog(app.move_to_group(&id, &name), &dialog, &error);
             }
         });
         parts.dialog.present();
@@ -1595,7 +1631,12 @@ fn host_row(host: &Host) -> (gtk::ListBoxRow, gtk::Image, gtk::Button) {
         .css_classes(["flat"])
         .build();
     content.append(&edit);
-    (gtk::ListBoxRow::builder().child(&content).build(), icon, edit)
+    // Eine schmale Liste kürzt beides ab.
+    let row = gtk::ListBoxRow::builder()
+        .child(&content)
+        .tooltip_text(format!("{}\n{}", host.alias, host.address()))
+        .build();
+    (row, icon, edit)
 }
 
 /// Strg+Umschalt+C/V, da Strg+C im Terminal ein Abbruchsignal sendet.

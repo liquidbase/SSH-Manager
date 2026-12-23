@@ -3,7 +3,7 @@
 //! Verbindungen aus `~/.ssh/config` werden zusätzlich angezeigt. Für sie steht
 //! hier nur die Gruppe, die Datei selbst kennt keine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -20,10 +20,16 @@ pub enum Source {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Connection {
+    /// Eindeutige Kennung, Namen dürfen mehrfach vorkommen. Neue Verbindungen
+    /// erhalten sie beim Speichern.
+    pub id: String,
     pub host: Host,
     /// Leer, wenn die Verbindung keiner Gruppe angehört.
     pub group: String,
     pub source: Source,
+    /// Eintrag in `~/.ssh/config`, den diese eigene Verbindung ersetzt. Er wird
+    /// nicht angezeigt, seine weiteren Optionen gelten aber.
+    pub ssh_alias: Option<String>,
 }
 
 impl Connection {
@@ -35,6 +41,15 @@ impl Connection {
         }
     }
 
+    /// Ziel für `ssh`. Der Name eigener Verbindungen ist nur zur Anzeige da.
+    pub fn destination(&self) -> &str {
+        match self.source {
+            Source::App => self.ssh_alias.as_ref().or(self.host.hostname.as_ref()),
+            Source::SshConfig => None,
+        }
+        .unwrap_or(&self.host.alias)
+    }
+
     /// Kommt jedes Wort der Suche in Name, Adresse oder Gruppe vor?
     fn matches(&self, query: &str) -> bool {
         let text = format!("{} {} {}", self.host.alias, self.host.address(), self.group);
@@ -43,8 +58,20 @@ impl Connection {
     }
 }
 
+fn app_id(id: u64) -> String {
+    format!("app:{id}")
+}
+
+fn ssh_config_id(alias: &str) -> String {
+    format!("ssh:{alias}")
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct File {
+    /// Zuletzt vergebene Kennung. Kennungen gelöschter Verbindungen werden nicht
+    /// neu vergeben, sonst träfe ein noch offener Tab die falsche.
+    #[serde(default)]
+    last_id: u64,
     /// Gruppen der Einträge aus `~/.ssh/config`, je Name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ssh_config_groups: BTreeMap<String, String>,
@@ -54,10 +81,15 @@ struct File {
 
 #[derive(Serialize, Deserialize)]
 struct Stored {
+    /// 0, solange keine vergeben ist.
+    #[serde(default)]
+    id: u64,
     #[serde(flatten)]
     host: Host,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh_alias: Option<String>,
 }
 
 /// Verwaltet beide Quellen.
@@ -84,15 +116,19 @@ impl Store {
             .hosts
             .into_iter()
             .map(|stored| Connection {
+                id: app_id(stored.id),
+                ssh_alias: stored.ssh_alias,
                 host: stored.host,
                 group: stored.group,
                 source: Source::App,
             })
             .collect();
         for host in config {
-            // Gleichnamige eigene Einträge haben Vorrang.
-            if !connections.iter().any(|c| c.host.alias == host.alias) {
+            let replaced = |c: &Connection| c.ssh_alias.as_ref() == Some(&host.alias);
+            if !connections.iter().any(replaced) {
                 connections.push(Connection {
+                    id: ssh_config_id(&host.alias),
+                    ssh_alias: None,
                     group: file.ssh_config_groups.get(&host.alias).cloned().unwrap_or_default(),
                     host,
                     source: Source::SshConfig,
@@ -112,7 +148,10 @@ impl Store {
     }
 
     fn parse(&self, text: &str) -> Result<File, String> {
-        toml::from_str(text).map_err(|e| format!("{} ist fehlerhaft: {e}", self.path.display()))
+        let mut file: File = toml::from_str(text)
+            .map_err(|e| format!("{} ist fehlerhaft: {e}", self.path.display()))?;
+        file.assign_ids();
+        Ok(file)
     }
 
     /// Eine fehlerhafte Datei führt zum Abbruch und wird nie überschrieben.
@@ -124,19 +163,25 @@ impl Store {
         })
     }
 
-    pub fn add(&self, new: &Connection) -> Result<(), String> {
+    /// Speichert eine neue Verbindung und liefert ihre Kennung.
+    pub fn add(&self, new: &Connection) -> Result<String, String> {
         if new.source == Source::SshConfig {
             ssh_config::add(&self.ssh_dir, &new.host)?;
         }
-        self.edit(|file| file.put(None, new))
+        let mut id = String::new();
+        self.edit(|file| id = file.put(None, new))?;
+        Ok(id)
     }
 
-    /// Ersetzt `old` durch `new`, beide aus derselben Quelle.
-    pub fn update(&self, old: &Connection, new: &Connection) -> Result<(), String> {
+    /// Ersetzt `old` durch `new`, beide aus derselben Quelle. Liefert die
+    /// Kennung, bei Einträgen aus `~/.ssh/config` hängt sie am Namen.
+    pub fn update(&self, old: &Connection, new: &Connection) -> Result<String, String> {
         if new.source == Source::SshConfig && old.host != new.host {
             ssh_config::update(&self.ssh_dir, &old.host, &new.host)?;
         }
-        self.edit(|file| file.put(Some(&old.host.alias), new))
+        let mut id = String::new();
+        self.edit(|file| id = file.put(Some(old), new))?;
+        Ok(id)
     }
 
     pub fn remove(&self, connection: &Connection) -> Result<(), String> {
@@ -145,7 +190,7 @@ impl Store {
             ssh_config::remove(&self.ssh_dir, alias)?;
         }
         self.edit(|file| match connection.source {
-            Source::App => file.hosts.retain(|h| h.host.alias != *alias),
+            Source::App => file.hosts.retain(|h| app_id(h.id) != connection.id),
             Source::SshConfig => drop(file.ssh_config_groups.remove(alias)),
         })
     }
@@ -170,26 +215,61 @@ impl Store {
 }
 
 impl File {
-    fn put(&mut self, old_alias: Option<&str>, new: &Connection) {
+    /// Vergibt fehlende Kennungen, bei unveränderter Datei immer dieselben.
+    fn assign_ids(&mut self) {
+        let highest = self.hosts.iter().map(|h| h.id).max().unwrap_or(0);
+        self.last_id = self.last_id.max(highest);
+        let mut seen = HashSet::new();
+        for stored in &mut self.hosts {
+            if stored.id == 0 {
+                // Früher war der Name zugleich das Ziel für `ssh`.
+                let alias = &stored.host.alias;
+                if stored.ssh_alias.is_none() && ssh_config::is_alias(alias) {
+                    stored.ssh_alias = Some(alias.clone());
+                }
+            }
+            // Doppelt sind sie nur, wenn jemand die Datei von Hand ändert.
+            if stored.id == 0 || !seen.insert(stored.id) {
+                self.last_id += 1;
+                stored.id = self.last_id;
+                seen.insert(stored.id);
+            }
+        }
+    }
+
+    fn put(&mut self, old: Option<&Connection>, new: &Connection) -> String {
         match new.source {
             Source::App => {
-                let stored = Stored {
+                let mut stored = Stored {
+                    id: 0,
                     host: new.host.clone(),
                     group: new.group.clone(),
+                    ssh_alias: new.ssh_alias.clone(),
                 };
-                match self.hosts.iter_mut().find(|h| Some(h.host.alias.as_str()) == old_alias) {
-                    Some(existing) => *existing = stored,
-                    None => self.hosts.push(stored),
+                let is_old = |h: &&mut Stored| old.is_some_and(|old| app_id(h.id) == old.id);
+                match self.hosts.iter_mut().find(is_old) {
+                    Some(existing) => {
+                        stored.id = existing.id;
+                        *existing = stored;
+                        app_id(existing.id)
+                    }
+                    None => {
+                        self.last_id += 1;
+                        stored.id = self.last_id;
+                        self.hosts.push(stored);
+                        app_id(self.last_id)
+                    }
                 }
             }
             Source::SshConfig => {
-                if let Some(alias) = old_alias {
-                    self.ssh_config_groups.remove(alias);
+                if let Some(old) = old {
+                    self.ssh_config_groups.remove(&old.host.alias);
                 }
                 if !new.group.is_empty() {
                     self.ssh_config_groups
                         .insert(new.host.alias.clone(), new.group.clone());
                 }
+                ssh_config_id(&new.host.alias)
             }
         }
     }
@@ -247,6 +327,8 @@ mod tests {
 
     fn connection(alias: &str, group: &str, source: Source) -> Connection {
         Connection {
+            id: String::new(),
+            ssh_alias: None,
             host: Host {
                 alias: alias.into(),
                 hostname: Some(format!("{alias}.lan")),
@@ -263,7 +345,7 @@ mod tests {
     fn stores_without_ssh_config() {
         let home = Home::new("store");
         let mut web = connection("web", "Büro \"1\"", Source::App);
-        home.0.add(&web).unwrap();
+        web.id = home.0.add(&web).unwrap();
         home.0.add(&connection("db", "", Source::App)).unwrap();
         assert!(!home.0.ssh_dir.exists());
         assert_eq!(home.0.load().0[0], web);
@@ -291,10 +373,16 @@ mod tests {
         let new = Connection { group: "G".into(), ..old.clone() };
         home.0.update(&old, &new).unwrap();
         assert_eq!(fs::read_to_string(home.config()).unwrap(), text);
-        // Eigener Eintrag überdeckt den gleichnamigen, beim Löschen erscheint
-        // der andere wieder.
-        let own = connection("c", "G", Source::App);
-        home.0.add(&own).unwrap();
+        // Ein gleichnamiger eigener Eintrag steht daneben, ein übernommener
+        // ersetzt ihn, bis er gelöscht wird.
+        let mut own = connection("c", "G", Source::App);
+        own.id = home.0.add(&own).unwrap();
+        assert_eq!(home.list().len(), 4);
+        assert_eq!(own.destination(), "c.lan");
+        home.0.remove(&own).unwrap();
+        own.ssh_alias = Some("c".into());
+        own.id = home.0.add(&own).unwrap();
+        assert_eq!(own.destination(), "c");
         assert_eq!(home.list()[0], ("c".into(), "G".into(), Source::App));
         assert_eq!(home.list().len(), 3);
         assert!(home.0.in_ssh_config("c"));
@@ -304,6 +392,43 @@ mod tests {
         assert_eq!(home.list()[2], ("c".into(), String::new(), Source::SshConfig));
         home.0.rename_group("Neu", "").unwrap();
         assert!(home.list().iter().all(|c| c.1.is_empty()));
+    }
+
+    #[test]
+    fn same_names_stay_separate() {
+        let home = Home::new("same");
+        let mut a = connection("Mein Server", "", Source::App);
+        let mut b = a.clone();
+        b.host.hostname = Some("b.lan".into());
+        a.id = home.0.add(&a).unwrap();
+        b.id = home.0.add(&b).unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!(b.destination(), "b.lan");
+        let mut changed = b.clone();
+        changed.group = "G".into();
+        assert_eq!(home.0.update(&b, &changed).unwrap(), b.id);
+        assert_eq!(home.0.load().0, [a.clone(), changed.clone()]);
+        // Die Kennung einer gelöschten Verbindung wird nicht neu vergeben.
+        home.0.remove(&changed).unwrap();
+        assert_eq!(home.0.load().0, [a.clone()]);
+        assert!(![&a.id, &b.id].contains(&&home.0.add(&b).unwrap()));
+    }
+
+    #[test]
+    fn reads_files_without_ids() {
+        let home = Home::new("legacy");
+        home.0.add(&connection("x", "", Source::App)).unwrap();
+        let entry = |name: &str| format!("[[host]]\nname = \"{name}\"\nhostname = \"h\"\n");
+        let text = [entry("web"), entry("mit Leerzeichen"), entry("db")].concat();
+        fs::write(&home.0.path, text).unwrap();
+        fs::create_dir_all(&home.0.ssh_dir).unwrap();
+        fs::write(home.config(), "Host web\n  ProxyJump j\n").unwrap();
+        let (before, _) = home.0.load();
+        let targets: Vec<_> = before.iter().map(Connection::destination).collect();
+        assert_eq!(targets, ["web", "h", "db"]);
+        // Die Kennungen bleiben, wenn sie beim Speichern in die Datei kommen.
+        home.0.add(&connection("neu", "", Source::App)).unwrap();
+        assert_eq!(home.0.load().0[..3], before);
     }
 
     #[test]

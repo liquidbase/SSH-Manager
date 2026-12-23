@@ -38,16 +38,11 @@ impl Host {
         text
     }
 
-    /// Prüft Eingaben, bevor sie in die Konfiguration geschrieben werden.
+    /// Prüft Eingaben vor dem Speichern. Für Namen in `~/.ssh/config` gilt
+    /// zusätzlich [`is_alias`].
     pub fn validate(&self) -> Result<(), String> {
-        let bad = |s: &str| {
-            s.is_empty()
-                || s.starts_with('-')
-                || s.chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || "\"'\\#=".contains(c))
-        };
-        if bad(&self.alias) || is_pattern(&self.alias) || self.alias.contains(',') {
-            return Err("Der Name fehlt oder enthält Leer- oder Sonderzeichen.".into());
+        if self.alias.trim().is_empty() || self.alias.contains(char::is_control) {
+            return Err("Der Name fehlt oder enthält nicht erlaubte Zeichen.".into());
         }
         if self.hostname.as_deref().is_none_or(bad) {
             return Err("Die Adresse fehlt oder ist ungültig.".into());
@@ -97,6 +92,19 @@ impl Host {
         }
         block
     }
+}
+
+fn bad(value: &str) -> bool {
+    value.is_empty()
+        || value.starts_with('-')
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "\"'\\#=".contains(c))
+}
+
+/// Taugt der Name als `Host` in der Konfiguration und als Ziel für `ssh`?
+pub fn is_alias(name: &str) -> bool {
+    !bad(name) && !is_pattern(name) && !name.contains(',')
 }
 
 fn is_pattern(name: &str) -> bool {
@@ -468,7 +476,12 @@ mod tests {
     fn rejects_unsafe_input() {
         assert!(host("ok").validate().is_ok());
         for alias in ["", "-oProxyCommand=x", "a b", "a\nb", "*"] {
-            assert!(host(alias).validate().is_err(), "{alias:?}");
+            assert!(!is_alias(alias), "{alias:?}");
+        }
+        assert!(is_alias("web-1.lan"));
+        assert!(host("Mein Server (alt)").validate().is_ok());
+        for name in ["", " ", "a\nb"] {
+            assert!(host(name).validate().is_err(), "{name:?}");
         }
         let mut h = host("ok");
         h.hostname = Some("x\nProxyCommand y".into());

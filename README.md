@@ -123,6 +123,7 @@ Zum Sichern oder Umziehen auf einen anderen Rechner genügt es, diesen Ordner zu
 
 ```toml
 [[host]]
+id = 1
 name = "webserver"
 hostname = "192.0.2.10"
 user = "admin"
@@ -131,6 +132,7 @@ identity = "/home/name/.ssh/id_ed25519"
 group = "Arbeit"
 ```
 
+- Die `id` vergibt die App, sie unterscheidet Verbindungen mit gleichem Namen.
 - Vom SSH-Key wird nur der Pfad gespeichert, nie der Inhalt.
 - Passwörter und Passphrasen speichert die App nicht. `ssh` fragt sie im Terminal ab.
 
@@ -138,7 +140,8 @@ group = "Arbeit"
 
 - Beim Anlegen kannst du als Speicherort auch `~/.ssh/config` wählen. Solche Verbindungen funktionieren zusätzlich im normalen Terminal mit `ssh <name>`.
 - „In SSH-Manager übernehmen“ im Bearbeiten-Dialog kopiert Name, Adresse, Benutzer, Port und SSH-Key eines Eintrags in die App. Weitere Optionen wie `ProxyJump` wirken nur, solange der Eintrag in `~/.ssh/config` bestehen bleibt.
-- Bei gleichem Namen haben die Angaben der App Vorrang.
+- Eine übernommene Verbindung ersetzt den ursprünglichen Eintrag in der Liste. Löschst du sie, erscheint er wieder.
+- Namen in der App dürfen Leerzeichen enthalten und mehrfach vorkommen. In `~/.ssh/config` geht beides nicht.
 - Andere Einträge und Einstellungen in `~/.ssh/config` bleiben beim Bearbeiten erhalten.
 
 ## Bekannte Grenzen
