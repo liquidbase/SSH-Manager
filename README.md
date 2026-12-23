@@ -173,3 +173,5 @@ Fehler und Vorschläge gern als [Issue](https://github.com/liquidbase/SSH-Manage
 Copyright (C) 2026 liquidbase
 
 Dieses Programm ist freie Software und steht unter der [GNU General Public License, Version 3](LICENSE) (`GPL-3.0-only`). Du darfst es verwenden, verändern und weitergeben. Weitergegebene Fassungen müssen unter derselben Lizenz stehen, und der Quellcode muss verfügbar sein. Das Programm wird ohne jede Gewährleistung bereitgestellt.
+
+Ausgenommen ist das App-Icon `data/local.ssh_manager.SshManager.png`. Es steht nicht unter der GPL, dafür gelten die Bedingungen von Flaticon: <a href="https://www.flaticon.com/free-icons/ssh" title="ssh icons">Ssh icons created by surang - Flaticon</a>
