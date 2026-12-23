@@ -41,6 +41,13 @@ enum Row {
     Connection(String),
 }
 
+/// Ziel beim Ziehen einer Verbindung.
+#[derive(Clone)]
+enum DropGoal {
+    Group(String),
+    NewGroup,
+}
+
 struct App {
     window: gtk::ApplicationWindow,
     list: gtk::ListBox,
@@ -62,6 +69,11 @@ struct App {
     session_count: Cell<usize>,
     connections: RefCell<Vec<Connection>>,
     rows: RefCell<Vec<Row>>,
+    /// Ablageflächen unter der Liste, nur während des Ziehens sichtbar.
+    new_group_zone: gtk::Label,
+    ungroup_zone: gtk::Label,
+    /// Name der abgelegten Verbindung und ihr Ziel, bis das Ziehen endet.
+    dropped: RefCell<Option<(String, DropGoal)>>,
     /// Statussymbole der Listeneinträge, je Verbindungsname.
     icons: RefCell<HashMap<String, gtk::Image>>,
     /// Alle offenen Tabs in der Reihenfolge, in der sie geöffnet wurden.
@@ -83,7 +95,13 @@ fn main() -> glib::ExitCode {
 fn build_window(application: &gtk::Application) {
     // Das Standard-Theme färbt Knöpfe in markierten Zeilen weiß auf hellgrau.
     let css = gtk::CssProvider::new();
-    css.load_from_string(".navigation-sidebar row:selected button.flat { color: inherit; }");
+    css.load_from_string(
+        ".navigation-sidebar row:selected button.flat { color: inherit; }
+         .drop-zone { border: 1px dashed alpha(currentColor, 0.5); border-radius: 6px; padding: 10px; }
+         .navigation-sidebar row:drop(active), .drop-zone:drop(active) {
+             box-shadow: inset 0 0 0 2px @theme_selected_bg_color;
+         }",
+    );
     gtk::style_context_add_provider_for_display(
         &gdk::Display::default().expect("GTK läuft ohne Display"),
         &css,
@@ -118,6 +136,10 @@ fn build_window(application: &gtk::Application) {
         .build();
     sidebar.append(&search);
     sidebar.append(&scroller);
+    let new_group_zone = drop_zone("Neue Gruppe …");
+    let ungroup_zone = drop_zone("Aus Gruppe entfernen");
+    sidebar.append(&new_group_zone);
+    sidebar.append(&ungroup_zone);
 
     let stack = gtk::Stack::builder().hexpand(true).vexpand(true).build();
     stack.add_child(
@@ -210,6 +232,9 @@ fn build_window(application: &gtk::Application) {
         session_count: Cell::new(0),
         connections: RefCell::default(),
         rows: RefCell::default(),
+        new_group_zone,
+        ungroup_zone,
+        dropped: RefCell::default(),
         icons: RefCell::default(),
         sessions: RefCell::default(),
     });
@@ -218,6 +243,8 @@ fn build_window(application: &gtk::Application) {
         let app = app.clone();
         move |_, row| app.activate_row(row.index() as usize)
     });
+    app.accept_connections(&app.new_group_zone, DropGoal::NewGroup);
+    app.accept_connections(&app.ungroup_zone, DropGoal::Group(String::new()));
     app.search.connect_search_changed({
         let app = app.clone();
         move |_| app.rebuild_list()
@@ -355,7 +382,9 @@ impl App {
                 // Beim Suchen sind Treffer auch in eingeklappten Gruppen sichtbar.
                 let open =
                     !query.is_empty() || !self.settings.borrow().collapsed_groups.contains(group);
-                self.list.append(&self.group_row(group, members.len(), open));
+                let row = self.group_row(group, members.len(), open);
+                self.accept_connections(&row, DropGoal::Group(group.to_string()));
+                self.list.append(&row);
                 rows.push(Row::Group(group.to_string()));
                 if !open {
                     continue;
@@ -372,6 +401,8 @@ impl App {
                         }
                     }
                 });
+                self.make_draggable(&row, connection);
+                self.accept_connections(&row, DropGoal::Group(group.to_string()));
                 self.list.append(&row);
                 let alias = &connection.host.alias;
                 rows.push(Row::Connection(alias.clone()));
@@ -430,6 +461,88 @@ impl App {
             .child(&content)
             .selectable(false)
             .build()
+    }
+
+    fn make_draggable(self: &Rc<Self>, row: &gtk::ListBoxRow, connection: &Connection) {
+        let source = gtk::DragSource::builder()
+            .actions(gdk::DragAction::MOVE)
+            .build();
+        // Eigener Typ statt Text, sonst nähme das Terminal den Namen als Eingabe an.
+        let content = glib::BoxedAnyObject::new(connection.host.alias.clone());
+        source.set_content(Some(&gdk::ContentProvider::for_value(&content.to_value())));
+        source.connect_drag_begin({
+            let app = Rc::downgrade(self);
+            let row = row.downgrade();
+            let grouped = !connection.group.is_empty();
+            move |source, _| {
+                source.set_icon(Some(&gtk::WidgetPaintable::new(row.upgrade().as_ref())), 0, 0);
+                if let Some(app) = app.upgrade() {
+                    app.dropped.replace(None);
+                    app.new_group_zone.set_visible(true);
+                    app.ungroup_zone.set_visible(grouped);
+                }
+            }
+        });
+        // Erst jetzt verschieben: Der Neuaufbau der Liste entfernt die Zeile,
+        // an der der Ziehvorgang hängt.
+        source.connect_drag_end({
+            let app = Rc::downgrade(self);
+            move |_, _, _| {
+                let Some(app) = app.upgrade() else { return };
+                glib::idle_add_local_once(move || {
+                    app.new_group_zone.set_visible(false);
+                    app.ungroup_zone.set_visible(false);
+                    let dropped = app.dropped.take();
+                    match dropped {
+                        Some((alias, DropGoal::Group(group))) => {
+                            if let Err(e) = app.move_to_group(&alias, &group) {
+                                app.show_error("Verschieben fehlgeschlagen", &e);
+                            }
+                        }
+                        Some((alias, DropGoal::NewGroup)) => app.show_new_group_dialog(&alias),
+                        None => {}
+                    }
+                });
+            }
+        });
+        row.add_controller(source);
+    }
+
+    fn accept_connections(self: &Rc<Self>, widget: &impl IsA<gtk::Widget>, goal: DropGoal) {
+        let target =
+            gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
+        let app = Rc::downgrade(self);
+        target.connect_drop(move |_, value, _, _| {
+            let (Some(app), Ok(content)) = (app.upgrade(), value.get::<glib::BoxedAnyObject>())
+            else {
+                return false;
+            };
+            let Ok(alias) = content.try_borrow::<String>() else {
+                return false;
+            };
+            app.dropped.replace(Some((alias.clone(), goal.clone())));
+            true
+        });
+        widget.add_controller(target);
+    }
+
+    /// Ordnet eine Verbindung einer Gruppe zu, leer entfernt sie aus ihrer.
+    fn move_to_group(self: &Rc<Self>, alias: &str, group: &str) -> Result<(), String> {
+        check_group(group)?;
+        let old = {
+            let connections = self.connections.borrow();
+            connections.iter().find(|c| c.host.alias == alias).cloned()
+        };
+        let Some(old) = old.filter(|c| c.group != group) else {
+            return Ok(());
+        };
+        let new = Connection {
+            group: group.to_string(),
+            ..old.clone()
+        };
+        self.store.update(&old, &new)?;
+        self.reload();
+        Ok(())
     }
 
     fn activate_row(self: &Rc<Self>, index: usize) {
@@ -1234,48 +1347,34 @@ impl App {
         Ok(())
     }
 
+    fn show_new_group_dialog(self: &Rc<Self>, alias: &str) {
+        let parts = NameDialog::new(&self.window, "Neue Gruppe", "");
+        let app = self.clone();
+        let alias = alias.to_string();
+        let (dialog, entry, error) = (parts.dialog.downgrade(), parts.entry, parts.error);
+        parts.save.connect_clicked(move |_| {
+            let name = entry.text().trim().to_string();
+            if let Some(dialog) = dialog.upgrade().filter(|_| !name.is_empty()) {
+                app.finish_dialog(app.move_to_group(&alias, &name), &dialog, &error);
+            }
+        });
+        parts.dialog.present();
+    }
+
     fn show_group_dialog(self: &Rc<Self>, group: &str) {
-        let content = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(10)
-            .margin_top(18)
-            .margin_bottom(18)
-            .margin_start(18)
-            .margin_end(18)
-            .build();
-        let entry = gtk::Entry::builder()
-            .text(group)
-            .activates_default(true)
-            .build();
-        let error = gtk::Label::builder()
-            .wrap(true)
-            .xalign(0.0)
-            .css_classes(["error"])
-            .visible(false)
-            .build();
+        let NameDialog {
+            dialog,
+            content,
+            entry,
+            error,
+            save,
+        } = NameDialog::new(&self.window, "Gruppe umbenennen", group);
         let dissolve = gtk::Button::builder()
             .label("Gruppe auflösen")
             .tooltip_text("Die Verbindungen bleiben erhalten")
             .halign(gtk::Align::Start)
             .build();
-        content.append(&entry);
-        content.append(&error);
         content.append(&dissolve);
-        let save = gtk::Button::builder()
-            .label("Speichern")
-            .css_classes(["suggested-action"])
-            .build();
-        let header = gtk::HeaderBar::new();
-        header.pack_end(&save);
-        let dialog = gtk::Window::builder()
-            .title("Gruppe umbenennen")
-            .transient_for(&self.window)
-            .modal(true)
-            .default_width(380)
-            .titlebar(&header)
-            .child(&content)
-            .default_widget(&save)
-            .build();
 
         let rename = {
             let app = self.clone();
@@ -1307,6 +1406,87 @@ impl App {
         dissolve.connect_clicked(move |_| rename(""));
         dialog.present();
     }
+}
+
+/// Kleiner Dialog mit einem Namensfeld.
+struct NameDialog {
+    dialog: gtk::Window,
+    content: gtk::Box,
+    entry: gtk::Entry,
+    error: gtk::Label,
+    save: gtk::Button,
+}
+
+impl NameDialog {
+    fn new(parent: &gtk::ApplicationWindow, title: &str, name: &str) -> Self {
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .margin_top(18)
+            .margin_bottom(18)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+        let entry = gtk::Entry::builder()
+            .text(name)
+            .placeholder_text("Name der Gruppe")
+            .activates_default(true)
+            .build();
+        let error = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["error"])
+            .visible(false)
+            .build();
+        content.append(&entry);
+        content.append(&error);
+        let save = gtk::Button::builder()
+            .label("Speichern")
+            .css_classes(["suggested-action"])
+            .build();
+        let header = gtk::HeaderBar::new();
+        header.pack_end(&save);
+        let dialog = gtk::Window::builder()
+            .title(title)
+            .transient_for(parent)
+            .modal(true)
+            .default_width(380)
+            .titlebar(&header)
+            .child(&content)
+            .default_widget(&save)
+            .build();
+        let keys = gtk::EventControllerKey::new();
+        let weak = dialog.downgrade();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key != gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(dialog) = weak.upgrade() {
+                dialog.close();
+            }
+            glib::Propagation::Stop
+        });
+        dialog.add_controller(keys);
+        NameDialog {
+            dialog,
+            content,
+            entry,
+            error,
+            save,
+        }
+    }
+}
+
+fn drop_zone(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .margin_top(3)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .css_classes(["drop-zone"])
+        .visible(false)
+        .build()
 }
 
 fn check_group(name: &str) -> Result<(), String> {

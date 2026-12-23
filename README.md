@@ -50,7 +50,9 @@ Das Programm liegt danach unter `~/.cargo/bin/ssh-manager`. Zum Ausprobieren ohn
 | Verbindung anlegen | „+“ oben links |
 | Verbinden | Verbindung in der Liste anklicken |
 | Suchen | Suchfeld über der Liste, Enter öffnet den ersten Treffer |
-| Gruppe anlegen oder wechseln | Im Dialog der Verbindung den Gruppennamen eintragen |
+| Verbindung in eine Gruppe verschieben | Auf die Gruppe oder eine Verbindung darin ziehen |
+| Neue Gruppe anlegen, aus Gruppe entfernen | Verbindung auf die Fläche ziehen, die dabei unter der Liste erscheint |
+| Gruppe per Eingabe festlegen | Im Dialog der Verbindung den Gruppennamen eintragen |
 | Gruppe ein- oder ausklappen | Gruppe anklicken |
 | Gruppe umbenennen oder auflösen | Stift-Symbol neben der Gruppe |
 | Schrift und Farben ändern | Zahnrad oben rechts |
