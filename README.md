@@ -9,7 +9,8 @@ Die Verbindungen stehen in deiner normalen `~/.ssh/config`. Alles, was du in der
 - Verbindungen anlegen, bearbeiten und löschen
 - SSH-Key je Verbindung auswählen
 - Mehrere Sitzungen gleichzeitig in Tabs, auch mehrere zum selben Server
-- Dateien per SCP hochladen, ohne sich erneut anzumelden
+- Dateien und Ordner per SCP hoch- und herunterladen, ohne sich erneut anzumelden
+- Hochladen auch per Drag-and-drop aus dem Dateimanager
 - Rückfrage, bevor eine offene Verbindung getrennt wird
 - Liest auch per `Include` eingebundene Konfigurationsdateien
 
@@ -48,7 +49,8 @@ Das Programm liegt danach unter `~/.cargo/bin/ssh-manager`. Zum Ausprobieren ohn
 | Verbinden | Verbindung in der Liste anklicken |
 | Bearbeiten oder löschen | Stift-Symbol neben der Verbindung |
 | Weiteren Tab öffnen | „+“ in der Tab-Leiste, bei nur einem Tab der Knopf oben rechts |
-| Dateien hochladen | Pfeil-Symbol (Senden) oben rechts, bei offener Verbindung |
+| Dateien übertragen | Senden-Symbol oben rechts, bei offener Verbindung |
+| Hochladen per Drag-and-drop | Dateien oder Ordner auf das Terminal ziehen |
 | Nach dem Verbindungsende neu verbinden | Verbindung in der Liste erneut anklicken |
 | Liste neu laden | Kreispfeil oben links |
 
@@ -61,17 +63,19 @@ Die Tab-Leiste erscheint, sobald mehr als ein Tab offen ist.
 | Strg+Umschalt+W | Tab schließen |
 | Strg+Umschalt+C / Strg+Umschalt+V | Kopieren / Einfügen |
 
-## Dateien hochladen
+## Dateien übertragen
 
-1. Im gewünschten Tab anmelden und oben rechts auf das Senden-Symbol klicken.
-2. Eine oder mehrere Dateien auswählen.
-3. Zielordner auf dem Server angeben, zum Beispiel `/var/www` oder `~/backup`. Bleibt das Feld leer, landen die Dateien im Home-Verzeichnis.
+Melde dich zuerst im gewünschten Tab an. Das Terminal bleibt während einer Übertragung benutzbar.
 
-Gibt es eine Datei dort schon, fragt die App vor dem Überschreiben nach. Das Terminal bleibt währenddessen benutzbar.
+**Hochladen:** Klicke oben rechts auf das Senden-Symbol und wähle „Dateien hochladen“ oder „Ordner hochladen“, oder ziehe beides aus dem Dateimanager auf das Terminal. Gib dann den Zielordner auf dem Server an, zum Beispiel `/var/www` oder `~/backup`. Bleibt das Feld leer, ist das Home-Verzeichnis das Ziel.
 
-Eine Datei erscheint erst am Ziel, wenn sie vollständig übertragen ist. Bei einem Abbruch oder Verbindungsverlust wird die unvollständige Datei auf dem Server gelöscht, und eine vorhandene ältere Fassung bleibt unverändert. Während des Uploads braucht der Zielordner deshalb Platz für beide Fassungen.
+**Herunterladen:** Wähle im selben Menü „Herunterladen“. Im Fenster blätterst du durch die Ordner des Servers: Ein Doppelklick öffnet einen Ordner, mit Strg oder Umschalt wählst du mehrere Einträge aus.
 
-Die App spricht das SCP-Protokoll selbst und nutzt die bereits angemeldete Verbindung des Tabs. Auf dem Server muss `scp` installiert sein. Geschrieben wird mit den Rechten des angemeldeten Benutzers, `sudo` im Terminal ändert daran nichts.
+- Nach einer erfolgreichen Übertragung schließt sich das Fenster von selbst. Bei Fehlern, Abbruch oder übersprungenen Dateien bleibt es offen.
+- Vor dem Überschreiben fragt die App nach. Vorhandene Ordner werden zusammengeführt, gleichnamige Dateien darin ersetzt.
+- Dateien und Ordner erscheinen erst am Ziel, wenn sie vollständig übertragen sind. Bei einem Abbruch oder Verbindungsverlust wird Unvollständiges gelöscht, vorhandene Dateien bleiben unverändert. Deshalb braucht das Ziel währenddessen zusätzlichen Platz.
+- Die App spricht das SCP-Protokoll selbst und nutzt die bereits angemeldete Verbindung des Tabs. Auf dem Server muss `scp` installiert sein.
+- Es gelten die Rechte des angemeldeten Benutzers, `sudo` im Terminal ändert daran nichts.
 
 ## SSH-Keys
 
@@ -107,8 +111,9 @@ Host webserver
 - Muster wie `Host *` erscheinen nicht in der Liste, `ssh` wendet sie aber an.
 - Die App erkennt nicht, ob auf dem Server noch etwas läuft. Sie fragt deshalb bei jeder offenen Verbindung nach.
 - Bricht die Verbindung ab, können laufende Befehle auf dem Server enden. Starte lange Vorgänge wie Updates am besten in `tmux`.
-- Hochladen lassen sich nur Dateien, keine ganzen Ordner. Herunterladen geht noch nicht.
-- Stürzt der Server während eines Uploads ab, kann im Zielordner ein versteckter Ordner `.ssh-manager-…` zurückbleiben. Er kann gelöscht werden.
+- Beim Hochladen von Ordnern werden darin verlinkte Ordner (Symlinks) und Sonderdateien übersprungen und angezeigt. Beim Herunterladen folgt der Server solchen Links.
+- Beim Herunterladen zeigt der Balken den Fortschritt der aktuellen Datei, nicht der gesamten Übertragung.
+- Stürzt der Zielrechner während einer Übertragung ab, kann im Zielordner ein versteckter Ordner `.ssh-manager-…` zurückbleiben. Er kann gelöscht werden.
 
 ## Entwicklung
 
@@ -119,7 +124,8 @@ cargo clippy
 
 - `src/main.rs`: Oberfläche, Tabs und Terminals
 - `src/ssh_config.rs`: Lesen und Schreiben der SSH-Konfiguration
-- `src/upload.rs`: Hochladen über das SCP-Protokoll (die Tests brauchen `scp`)
+- `src/transfer.rs`: Übertragung über das SCP-Protokoll (die Tests brauchen `scp`)
+- `src/transfer_ui.rs`: Dialoge zum Hoch- und Herunterladen
 
 Fehler und Vorschläge gern als [Issue](https://github.com/liquidbase/SSH-Manager/issues) melden.
 
