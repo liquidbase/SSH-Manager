@@ -1,3 +1,4 @@
+mod keygen;
 mod settings;
 mod ssh_config;
 mod store;
@@ -8,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::{gdk, gio, glib, pango, prelude::*};
@@ -83,6 +84,11 @@ struct App {
 }
 
 fn main() -> glib::ExitCode {
+    // `ssh-keygen` ruft die App auf, um die Passphrase für einen neuen Key zu erfragen.
+    if let Ok(passphrase) = std::env::var(keygen::ASKPASS_VAR) {
+        println!("{passphrase}");
+        return glib::ExitCode::SUCCESS;
+    }
     let app = gtk::Application::builder().application_id(APP_ID).build();
     app.connect_activate(|app| match app.active_window() {
         Some(window) => window.present(),
@@ -572,6 +578,8 @@ impl App {
     }
 
     fn open_first_match(self: &Rc<Self>) {
+        // Die Liste folgt der Eingabe verzögert, ein schnelles Enter träfe sonst die alte.
+        self.rebuild_list();
         let first = self.rows.borrow().iter().find_map(|row| match row {
             Row::Connection(alias) => Some(alias.clone()),
             Row::Group(_) => None,
@@ -1082,11 +1090,16 @@ impl App {
             .tooltip_text("SSH-Key auswählen")
             .build();
         grid.attach(&browse, 2, 4, 1, 1);
+        let generate = gtk::Button::builder()
+            .label("Neuen SSH-Key erzeugen …")
+            .halign(gtk::Align::Start)
+            .build();
+        grid.attach(&generate, 1, 5, 1, 1);
 
         let old_group = existing.as_ref().map(|c| c.group.as_str());
-        let group = field(5, "Gruppe", "optional, neuer oder vorhandener Name", old_group);
+        let group = field(6, "Gruppe", "optional, neuer oder vorhandener Name", old_group);
         if let Some(choose) = self.group_chooser(&group) {
-            grid.attach(&choose, 2, 5, 1, 1);
+            grid.attach(&choose, 2, 6, 1, 1);
         }
         let own_file = "SSH-Manager";
         let ssh_file = "~/.ssh/config";
@@ -1096,8 +1109,8 @@ impl App {
             location.set_selected(u32::from(connection.source == Source::SshConfig));
             location.set_sensitive(false);
         }
-        grid.attach(&gtk::Label::builder().label("Speicherort").xalign(1.0).build(), 0, 6, 1, 1);
-        grid.attach(&location, 1, 6, 1, 1);
+        grid.attach(&gtk::Label::builder().label("Speicherort").xalign(1.0).build(), 0, 7, 1, 1);
+        grid.attach(&location, 1, 7, 1, 1);
 
         let error = gtk::Label::builder()
             .wrap(true)
@@ -1105,7 +1118,7 @@ impl App {
             .css_classes(["error"])
             .visible(false)
             .build();
-        grid.attach(&error, 0, 7, 3, 1);
+        grid.attach(&error, 0, 8, 3, 1);
 
         let cancel = gtk::Button::with_label("Abbrechen");
         let save = gtk::Button::builder()
@@ -1128,7 +1141,7 @@ impl App {
 
         if let Some(connection) = &existing {
             let buttons = gtk::Box::builder().spacing(10).build();
-            grid.attach(&buttons, 0, 8, 3, 1);
+            grid.attach(&buttons, 0, 9, 3, 1);
             self.add_delete_button(&buttons, connection, &dialog, &error);
             if connection.source == Source::SshConfig {
                 self.add_adopt_button(&buttons, connection, &dialog, &error);
@@ -1147,10 +1160,21 @@ impl App {
                     .open(dialog.upgrade().as_ref(), gio::Cancellable::NONE, move |result| {
                         // Abbrechen liefert ebenfalls einen Fehler, dann bleibt alles wie es ist.
                         if let Some(path) = result.ok().and_then(|file| file.path()) {
-                            // `%` leitet in der Konfiguration Platzhalter ein.
-                            identity.set_text(&path.to_string_lossy().replace('%', "%%"));
+                            identity.set_text(&identity_text(&path));
                         }
                     });
+            }
+        });
+        generate.connect_clicked({
+            let dialog = dialog.downgrade();
+            let (identity, alias) = (identity.clone(), alias.clone());
+            let ssh_dir = self.store.ssh_dir.clone();
+            move |_| {
+                let Some(dialog) = dialog.upgrade() else { return };
+                let identity = identity.clone();
+                keygen::show(&dialog, &ssh_dir, alias.text().trim(), move |path| {
+                    identity.set_text(&identity_text(path));
+                });
             }
         });
         cancel.connect_clicked({
@@ -1457,18 +1481,7 @@ impl NameDialog {
             .child(&content)
             .default_widget(&save)
             .build();
-        let keys = gtk::EventControllerKey::new();
-        let weak = dialog.downgrade();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key != gdk::Key::Escape {
-                return glib::Propagation::Proceed;
-            }
-            if let Some(dialog) = weak.upgrade() {
-                dialog.close();
-            }
-            glib::Propagation::Stop
-        });
-        dialog.add_controller(keys);
+        close_on_escape(&dialog);
         NameDialog {
             dialog,
             content,
@@ -1477,6 +1490,21 @@ impl NameDialog {
             save,
         }
     }
+}
+
+fn close_on_escape(dialog: &gtk::Window) {
+    let keys = gtk::EventControllerKey::new();
+    let weak = dialog.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key != gdk::Key::Escape {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(dialog) = weak.upgrade() {
+            dialog.close();
+        }
+        glib::Propagation::Stop
+    });
+    dialog.add_controller(keys);
 }
 
 fn drop_zone(text: &str) -> gtk::Label {
@@ -1492,6 +1520,11 @@ fn drop_zone(text: &str) -> gtk::Label {
         .css_classes(["drop-zone"])
         .visible(false)
         .build()
+}
+
+/// Schlüsselpfad für die Konfiguration, dort leitet `%` Platzhalter ein.
+fn identity_text(path: &Path) -> String {
+    path.to_string_lossy().replace('%', "%%")
 }
 
 fn check_group(name: &str) -> Result<(), String> {

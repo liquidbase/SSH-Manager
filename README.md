@@ -9,7 +9,7 @@ Die App speichert deine Verbindungen selbst, eine `~/.ssh/config` ist nicht nöt
 - Verbindungen anlegen, bearbeiten und löschen, mit eigenem Speicher oder in `~/.ssh/config`
 - Suche und frei benennbare, einklappbare Gruppen
 - Schriftart, Schriftgröße und Farben des Terminals einstellbar
-- SSH-Key je Verbindung auswählen
+- SSH-Key je Verbindung auswählen oder neu erzeugen
 - Mehrere Sitzungen gleichzeitig in Tabs, auch mehrere zum selben Server
 - Dateien und Ordner per SCP hoch- und herunterladen, ohne sich erneut anzumelden
 - Hochladen auch per Drag-and-drop aus dem Dateimanager
@@ -19,7 +19,7 @@ Die App speichert deine Verbindungen selbst, eine `~/.ssh/config` ist nicht nöt
 ## Voraussetzungen
 
 - Linux mit grafischer Oberfläche
-- OpenSSH-Client (`ssh`)
+- OpenSSH-Client (`ssh`, `ssh-keygen`)
 - GTK 4.12 oder neuer und VTE für GTK4
 - Zum Bauen: Rust 1.92 oder neuer, ein C-Compiler und `pkg-config`
 
@@ -90,10 +90,13 @@ Melde dich zuerst im gewünschten Tab an. Das Terminal bleibt während einer Üb
 
 ## SSH-Keys
 
-Im Dialog wählst du den **privaten** Schlüssel aus, also die Datei ohne `.pub`. Falls du noch keinen hast:
+Im Dialog der Verbindung wählst du den **privaten** Schlüssel aus, also die Datei ohne `.pub`.
+
+Falls du noch keinen hast, klicke dort auf „Neuen SSH-Key erzeugen …“. Die App ruft dafür `ssh-keygen` auf, legt einen Ed25519-Key, auf Wunsch mit Passphrase, in `~/.ssh` ab und trägt ihn in die Verbindung ein. Vorhandene Dateien überschreibt sie nicht.
+
+Danach zeigt sie den **öffentlichen** Schlüssel zum Kopieren an. Der Server nimmt den Key erst an, wenn dieser dort in `~/.ssh/authorized_keys` steht. Das geht auch im Terminal:
 
 ```sh
-ssh-keygen -t ed25519
 ssh-copy-id -i ~/.ssh/id_ed25519.pub benutzer@server
 ```
 
@@ -148,6 +151,7 @@ cargo clippy
 - `src/main.rs`: Oberfläche, Tabs und Terminals
 - `src/store.rs`: Eigener Speicher für Verbindungen und Gruppen
 - `src/ssh_config.rs`: Lesen und Schreiben der SSH-Konfiguration
+- `src/keygen.rs`: Erzeugen von SSH-Keys und der Dialog dazu (die Tests brauchen `ssh-keygen`)
 - `src/settings.rs`: Einstellungen und ihr Dialog
 - `src/transfer.rs`: Übertragung über das SCP-Protokoll (die Tests brauchen `scp`)
 - `src/transfer_ui.rs`: Dialoge zum Hoch- und Herunterladen
