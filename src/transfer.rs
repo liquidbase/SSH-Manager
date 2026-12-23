@@ -101,6 +101,8 @@ pub struct Entry {
 #[derive(Clone)]
 pub struct Target {
     pub alias: String,
+    /// Verbindungsdaten, falls sie nicht aus `~/.ssh/config` stammen.
+    pub options: Vec<String>,
     pub control_path: PathBuf,
 }
 
@@ -115,6 +117,7 @@ impl Target {
             // und Weiterleitungen aus der Konfiguration gelten nur fürs Terminal.
             .args(["-o", "ControlMaster=no", "-o", "BatchMode=yes"])
             .args(["-o", "RemoteCommand=none", "-o", "ClearAllForwardings=yes"])
+            .args(&self.options)
             .args(["--", &self.alias, script]);
         command
     }

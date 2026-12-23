@@ -2,11 +2,13 @@
 
 Ein grafischer SSH-Manager für Linux: links die Liste deiner Verbindungen, rechts das Terminal. Geschrieben in Rust mit GTK4 und VTE.
 
-Die Verbindungen stehen in deiner normalen `~/.ssh/config`. Alles, was du in der App anlegst, funktioniert deshalb auch im Terminal mit `ssh <name>`, und vorhandene Einträge erscheinen automatisch in der Liste.
+Die App speichert deine Verbindungen selbst, eine `~/.ssh/config` ist nicht nötig. Hast du bereits eine, erscheinen ihre Einträge automatisch in der Liste.
 
 ## Funktionen
 
-- Verbindungen anlegen, bearbeiten und löschen
+- Verbindungen anlegen, bearbeiten und löschen, mit eigenem Speicher oder in `~/.ssh/config`
+- Suche und frei benennbare, einklappbare Gruppen
+- Schriftart, Schriftgröße und Farben des Terminals einstellbar
 - SSH-Key je Verbindung auswählen
 - Mehrere Sitzungen gleichzeitig in Tabs, auch mehrere zum selben Server
 - Dateien und Ordner per SCP hoch- und herunterladen, ohne sich erneut anzumelden
@@ -47,6 +49,11 @@ Das Programm liegt danach unter `~/.cargo/bin/ssh-manager`. Zum Ausprobieren ohn
 |---|---|
 | Verbindung anlegen | „+“ oben links |
 | Verbinden | Verbindung in der Liste anklicken |
+| Suchen | Suchfeld über der Liste, Enter öffnet den ersten Treffer |
+| Gruppe anlegen oder wechseln | Im Dialog der Verbindung den Gruppennamen eintragen |
+| Gruppe ein- oder ausklappen | Gruppe anklicken |
+| Gruppe umbenennen oder auflösen | Stift-Symbol neben der Gruppe |
+| Schrift und Farben ändern | Zahnrad oben rechts |
 | Bearbeiten oder löschen | Stift-Symbol neben der Verbindung |
 | Weiteren Tab öffnen | „+“ in der Tab-Leiste, bei nur einem Tab der Knopf oben rechts |
 | Dateien übertragen | Senden-Symbol oben rechts, bei offener Verbindung |
@@ -62,6 +69,8 @@ Die Tab-Leiste erscheint, sobald mehr als ein Tab offen ist.
 | Strg+Umschalt+T | Weiterer Tab zur aktuellen Verbindung |
 | Strg+Umschalt+W | Tab schließen |
 | Strg+Umschalt+C / Strg+Umschalt+V | Kopieren / Einfügen |
+| Strg+Umschalt+F | Verbindung suchen |
+| Strg+Plus / Strg+Minus / Strg+0 | Schrift größer / kleiner / Standardgröße |
 
 ## Dateien übertragen
 
@@ -90,24 +99,36 @@ Die Datei darf nur für dich lesbar sein, sonst lehnt `ssh` sie ab. Das behebst 
 
 ## Was gespeichert wird
 
-Ein Eintrag in `~/.ssh/config` sieht so aus:
+| Datei | Inhalt |
+|---|---|
+| `~/.config/ssh-manager/connections.toml` | Verbindungen und Gruppen |
+| `~/.config/ssh-manager/settings.toml` | Schrift, Farben, eingeklappte Gruppen |
 
-```
-Host webserver
-    HostName 192.0.2.10
-    User admin
-    Port 22
-    IdentityFile "/home/name/.ssh/id_ed25519"
-    IdentitiesOnly yes
+Zum Sichern oder Umziehen auf einen anderen Rechner genügt es, diesen Ordner zu kopieren. SSH-Keys gehören nicht dazu und müssen getrennt gesichert werden. Ein Eintrag sieht so aus:
+
+```toml
+[[host]]
+name = "webserver"
+hostname = "192.0.2.10"
+user = "admin"
+port = 22
+identity = "/home/name/.ssh/id_ed25519"
+group = "Arbeit"
 ```
 
 - Vom SSH-Key wird nur der Pfad gespeichert, nie der Inhalt.
 - Passwörter und Passphrasen speichert die App nicht. `ssh` fragt sie im Terminal ab.
-- Andere Einträge und Einstellungen in der Datei bleiben beim Bearbeiten erhalten.
+
+### Zusammenspiel mit `~/.ssh/config`
+
+- Beim Anlegen kannst du als Speicherort auch `~/.ssh/config` wählen. Solche Verbindungen funktionieren zusätzlich im normalen Terminal mit `ssh <name>`.
+- „In SSH-Manager übernehmen“ im Bearbeiten-Dialog kopiert Name, Adresse, Benutzer, Port und SSH-Key eines Eintrags in die App. Weitere Optionen wie `ProxyJump` wirken nur, solange der Eintrag in `~/.ssh/config` bestehen bleibt.
+- Bei gleichem Namen haben die Angaben der App Vorrang.
+- Andere Einträge und Einstellungen in `~/.ssh/config` bleiben beim Bearbeiten erhalten.
 
 ## Bekannte Grenzen
 
-- Einträge für mehrere Hosts (`Host a b`) und Einträge aus eingebundenen Dateien lassen sich verwenden, aber nicht in der App ändern oder löschen.
+- Einträge für mehrere Hosts (`Host a b`) und Einträge aus eingebundenen Dateien lassen sich verwenden und gruppieren, aber nicht in der App ändern oder löschen.
 - Muster wie `Host *` erscheinen nicht in der Liste, `ssh` wendet sie aber an.
 - Die App erkennt nicht, ob auf dem Server noch etwas läuft. Sie fragt deshalb bei jeder offenen Verbindung nach.
 - Bricht die Verbindung ab, können laufende Befehle auf dem Server enden. Starte lange Vorgänge wie Updates am besten in `tmux`.
@@ -123,7 +144,9 @@ cargo clippy
 ```
 
 - `src/main.rs`: Oberfläche, Tabs und Terminals
+- `src/store.rs`: Eigener Speicher für Verbindungen und Gruppen
 - `src/ssh_config.rs`: Lesen und Schreiben der SSH-Konfiguration
+- `src/settings.rs`: Einstellungen und ihr Dialog
 - `src/transfer.rs`: Übertragung über das SCP-Protokoll (die Tests brauchen `scp`)
 - `src/transfer_ui.rs`: Dialoge zum Hoch- und Herunterladen
 

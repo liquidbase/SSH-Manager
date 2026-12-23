@@ -5,15 +5,22 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 const MAX_INCLUDE_DEPTH: usize = 16;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Host {
+    #[serde(rename = "name")]
     pub alias: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     /// Pfad zum privaten Schlüssel, so wie er in der Konfiguration steht.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
 }
 
@@ -70,6 +77,15 @@ impl Host {
             // zu vielen Schlüsseln aus dem Agent abbrechen.
             ("IdentitiesOnly", self.identity.as_ref().map(|_| "yes".into())),
         ]
+    }
+
+    /// Die Einstellungen als Optionen für die Befehlszeile von `ssh`.
+    pub fn ssh_options(&self) -> Vec<String> {
+        self.settings()
+            .into_iter()
+            .filter_map(|(key, value)| Some(["-o".to_string(), format!("{key}={}", value?)]))
+            .flatten()
+            .collect()
     }
 
     fn to_block(&self) -> String {
@@ -345,35 +361,38 @@ fn edit_block(text: &str, old: &Host, new: &Host) -> Result<String, String> {
 
 /// Speichert einen neuen Host in `config`.
 pub fn add(ssh_dir: &Path, host: &Host) -> Result<(), String> {
-    rewrite(ssh_dir, |text| Ok(insert_block(text, host)))
+    rewrite(&ssh_dir.join("config"), |text| Ok(insert_block(text, host)))
 }
 
 /// Speichert Änderungen an einem vorhandenen Host in `config`.
 pub fn update(ssh_dir: &Path, old: &Host, new: &Host) -> Result<(), String> {
-    rewrite(ssh_dir, |text| edit_block(text, old, new))
+    rewrite(&ssh_dir.join("config"), |text| edit_block(text, old, new))
 }
 
 /// Löscht einen Host aus `config`. Schlüsseldateien bleiben unberührt.
 pub fn remove(ssh_dir: &Path, alias: &str) -> Result<(), String> {
-    rewrite(ssh_dir, |text| remove_block(text, alias))
+    rewrite(&ssh_dir.join("config"), |text| remove_block(text, alias))
 }
 
-fn rewrite(
-    ssh_dir: &Path,
+/// Ändert eine Datei in einem Schritt und legt sie bei Bedarf samt Ordner an,
+/// lesbar nur für den eigenen Benutzer.
+pub fn rewrite(
+    path: &Path,
     change: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<(), String> {
     let failed = |e: io::Error| format!("Speichern fehlgeschlagen: {e}");
-    let (target, text, mode) = read_for_update(ssh_dir).map_err(failed)?;
+    let (target, text, mode) = read_for_update(path).map_err(failed)?;
     write_atomic(&target, &change(&text)?, mode).map_err(failed)
 }
 
-fn read_for_update(ssh_dir: &Path) -> io::Result<(PathBuf, String, u32)> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(ssh_dir)?;
-    let config = ssh_dir.join("config");
+fn read_for_update(path: &Path) -> io::Result<(PathBuf, String, u32)> {
+    if let Some(dir) = path.parent() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
     // Symlinks (z. B. auf ein Dotfiles-Repo) auflösen, statt sie zu ersetzen.
-    let target = match fs::canonicalize(&config) {
+    let target = match fs::canonicalize(path) {
         Ok(path) => path,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !config.is_symlink() => config,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => path.to_path_buf(),
         Err(e) => return Err(e),
     };
     if target.exists() {

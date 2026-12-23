@@ -1,4 +1,6 @@
+mod settings;
 mod ssh_config;
+mod store;
 mod transfer;
 mod transfer_ui;
 
@@ -10,7 +12,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk::{gdk, gio, glib, pango, prelude::*};
+use settings::Settings;
 use ssh_config::Host;
+use store::{Connection, Source, Store};
 use vte::prelude::*;
 
 const APP_ID: &str = "local.ssh_manager.SshManager";
@@ -30,9 +34,19 @@ struct Session {
     running: Cell<bool>,
 }
 
+/// Zeile der Verbindungsliste, gleiche Reihenfolge wie in der `ListBox`.
+#[derive(Clone)]
+enum Row {
+    Group(String),
+    Connection(String),
+}
+
 struct App {
     window: gtk::ApplicationWindow,
     list: gtk::ListBox,
+    /// Text anstelle einer leeren Liste.
+    placeholder: gtk::Label,
+    search: gtk::SearchEntry,
     /// Zeigt den Hinweistext oder, sobald Tabs offen sind, das Notebook.
     stack: gtk::Stack,
     tabs: gtk::Notebook,
@@ -41,10 +55,13 @@ struct App {
     /// Auswahl der Verbindungen für einen neuen Tab.
     host_menu: gio::Menu,
     transfer_button: gtk::MenuButton,
-    ssh_dir: PathBuf,
+    store: Store,
+    settings: RefCell<Settings>,
+    settings_path: PathBuf,
     control_dir: PathBuf,
     session_count: Cell<usize>,
-    hosts: RefCell<Vec<Host>>,
+    connections: RefCell<Vec<Connection>>,
+    rows: RefCell<Vec<Row>>,
     /// Statussymbole der Listeneinträge, je Verbindungsname.
     icons: RefCell<HashMap<String, gtk::Image>>,
     /// Alle offenen Tabs in der Reihenfolge, in der sie geöffnet wurden.
@@ -77,18 +94,30 @@ fn build_window(application: &gtk::Application) {
         .css_classes(["navigation-sidebar"])
         .build();
     let empty = gtk::Label::builder()
-        .label("Keine Verbindungen vorhanden.\nMit „+“ eine neue anlegen.")
         .justify(gtk::Justification::Center)
         .wrap(true)
         .margin_top(24)
         .css_classes(["dim-label"])
         .build();
     list.set_placeholder(Some(&empty));
-    let sidebar = gtk::ScrolledWindow::builder()
+    let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&list)
+        .vexpand(true)
+        .build();
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("Suchen")
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    let sidebar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
         .width_request(150)
         .build();
+    sidebar.append(&search);
+    sidebar.append(&scroller);
 
     let stack = gtk::Stack::builder().hexpand(true).vexpand(true).build();
     stack.add_child(
@@ -143,6 +172,12 @@ fn build_window(application: &gtk::Application) {
         .sensitive(false)
         .build();
     header.pack_end(&transfer_button);
+    let settings_button = gtk::Button::builder()
+        .icon_name("emblem-system-symbolic")
+        .tooltip_text("Einstellungen")
+        .focus_on_click(false)
+        .build();
+    header.pack_end(&settings_button);
 
     let window = gtk::ApplicationWindow::builder()
         .application(application)
@@ -153,25 +188,56 @@ fn build_window(application: &gtk::Application) {
         .child(&paned)
         .build();
 
+    let config_dir = glib::user_config_dir().join("ssh-manager");
+    let settings_path = config_dir.join("settings.toml");
     let app = Rc::new(App {
         window,
         list,
+        placeholder: empty,
+        search,
         stack,
         tabs,
         header_new_tab,
         host_menu,
         transfer_button,
-        ssh_dir: glib::home_dir().join(".ssh"),
+        store: Store {
+            path: config_dir.join("connections.toml"),
+            ssh_dir: glib::home_dir().join(".ssh"),
+        },
+        settings: RefCell::new(Settings::load(&settings_path)),
+        settings_path,
         control_dir: glib::user_runtime_dir().join("ssh-manager"),
         session_count: Cell::new(0),
-        hosts: RefCell::default(),
+        connections: RefCell::default(),
+        rows: RefCell::default(),
         icons: RefCell::default(),
         sessions: RefCell::default(),
     });
 
     app.list.connect_row_activated({
         let app = app.clone();
-        move |_, row| app.open(row.index() as usize)
+        move |_, row| app.activate_row(row.index() as usize)
+    });
+    app.search.connect_search_changed({
+        let app = app.clone();
+        move |_| app.rebuild_list()
+    });
+    app.search.connect_activate({
+        let app = app.clone();
+        move |_| app.open_first_match()
+    });
+    app.search.connect_stop_search({
+        let app = app.clone();
+        move |search| {
+            search.set_text("");
+            if let Some(session) = app.current() {
+                session.terminal.grab_focus();
+            }
+        }
+    });
+    settings_button.connect_clicked({
+        let app = app.clone();
+        move |_| app.show_settings()
     });
     add.connect_clicked({
         let app = app.clone();
@@ -234,59 +300,206 @@ impl Session {
 }
 
 impl App {
+    /// Liest alle Verbindungen neu ein.
     fn reload(self: &Rc<Self>) {
-        let hosts = match ssh_config::load(&self.ssh_dir) {
-            Ok(hosts) => hosts,
-            Err(e) => {
-                gtk::AlertDialog::builder()
-                    .message("SSH-Konfiguration nicht lesbar")
-                    .detail(e.to_string())
-                    .build()
-                    .show(Some(&self.window));
-                return;
+        let (connections, error) = self.store.load();
+        self.host_menu.remove_all();
+        for (group, members) in store::grouped(&connections, "") {
+            let section = gio::Menu::new();
+            for connection in members {
+                let alias = &connection.host.alias;
+                // Ein einzelner Unterstrich würde ein Tastenkürzel markieren.
+                let item = gio::MenuItem::new(Some(&alias.replace('_', "__")), None);
+                item.set_action_and_target_value(Some("win.new-tab"), Some(&alias.to_variant()));
+                section.append_item(&item);
             }
-        };
-        let selected = self
-            .list
-            .selected_row()
-            .and_then(|row| Some(self.hosts.borrow().get(row.index() as usize)?.alias.clone()));
+            let title = Some(group).filter(|g| !g.is_empty());
+            self.host_menu.append_section(title, &section);
+        }
+        self.connections.replace(connections);
+        self.rebuild_list();
+        if let Some(error) = error {
+            self.show_error("Verbindungen nicht vollständig lesbar", &error);
+        }
+    }
 
+    fn show_error(&self, message: &str, detail: &str) {
+        gtk::AlertDialog::builder()
+            .modal(true)
+            .message(message)
+            .detail(detail)
+            .build()
+            .show(Some(&self.window));
+    }
+
+    /// Baut die Liste passend zu Suche und eingeklappten Gruppen auf.
+    fn rebuild_list(self: &Rc<Self>) {
         // Nicht `remove_all`: Das würde auch den Platzhaltertext entfernen.
         while let Some(row) = self.list.row_at_index(0) {
             self.list.remove(&row);
         }
         self.icons.borrow_mut().clear();
-        self.host_menu.remove_all();
-        for host in &hosts {
-            let (row, icon, edit) = host_row(host);
-            edit.connect_clicked({
-                let app = Rc::downgrade(self);
-                let host = host.clone();
-                move |_| {
-                    if let Some(app) = app.upgrade() {
-                        app.show_host_dialog(Some(host.clone()));
-                    }
+        let query = self.search.text();
+        let query = query.trim();
+        self.placeholder.set_label(if query.is_empty() {
+            "Keine Verbindungen vorhanden.\nMit „+“ eine neue anlegen."
+        } else {
+            "Nichts gefunden."
+        });
+
+        let connections = self.connections.borrow();
+        let has_groups = connections.iter().any(|c| !c.group.is_empty());
+        let mut rows = Vec::new();
+        for (group, members) in store::grouped(&connections, query) {
+            if has_groups {
+                // Beim Suchen sind Treffer auch in eingeklappten Gruppen sichtbar.
+                let open =
+                    !query.is_empty() || !self.settings.borrow().collapsed_groups.contains(group);
+                self.list.append(&self.group_row(group, members.len(), open));
+                rows.push(Row::Group(group.to_string()));
+                if !open {
+                    continue;
                 }
-            });
-            self.list.append(&row);
-            // Ein einzelner Unterstrich würde in Menüs ein Tastenkürzel markieren.
-            let item = gio::MenuItem::new(Some(&host.alias.replace('_', "__")), None);
-            item.set_action_and_target_value(Some("win.new-tab"), Some(&host.alias.to_variant()));
-            self.host_menu.append_item(&item);
-            if selected.as_ref() == Some(&host.alias) {
-                self.list.select_row(Some(&row));
             }
-            self.icons.borrow_mut().insert(host.alias.clone(), icon);
-            self.update_icon(&host.alias);
+            for connection in members {
+                let (row, icon, edit) = host_row(&connection.host);
+                edit.connect_clicked({
+                    let app = Rc::downgrade(self);
+                    let connection = connection.clone();
+                    move |_| {
+                        if let Some(app) = app.upgrade() {
+                            app.show_host_dialog(Some(connection.clone()));
+                        }
+                    }
+                });
+                self.list.append(&row);
+                let alias = &connection.host.alias;
+                rows.push(Row::Connection(alias.clone()));
+                self.icons.borrow_mut().insert(alias.clone(), icon);
+                self.update_icon(alias);
+            }
         }
-        self.hosts.replace(hosts);
+        self.rows.replace(rows);
         if let Some(session) = self.current() {
             self.select_host(&session.alias.borrow());
         }
     }
 
+    fn group_row(self: &Rc<Self>, group: &str, count: usize, open: bool) -> gtk::ListBoxRow {
+        let content = gtk::Box::builder().spacing(6).build();
+        content.append(&gtk::Image::from_icon_name(if open {
+            "pan-down-symbolic"
+        } else {
+            "pan-end-symbolic"
+        }));
+        let name = if group.is_empty() { "Ohne Gruppe" } else { group };
+        content.append(
+            &gtk::Label::builder()
+                .label(name)
+                .xalign(0.0)
+                .ellipsize(pango::EllipsizeMode::End)
+                .css_classes(["heading"])
+                .build(),
+        );
+        content.append(
+            &gtk::Label::builder()
+                .label(count.to_string())
+                .hexpand(true)
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build(),
+        );
+        if !group.is_empty() {
+            let edit = gtk::Button::builder()
+                .icon_name("document-edit-symbolic")
+                .tooltip_text("Gruppe umbenennen")
+                .css_classes(["flat"])
+                .build();
+            edit.connect_clicked({
+                let app = Rc::downgrade(self);
+                let group = group.to_string();
+                move |_| {
+                    if let Some(app) = app.upgrade() {
+                        app.show_group_dialog(&group);
+                    }
+                }
+            });
+            content.append(&edit);
+        }
+        gtk::ListBoxRow::builder()
+            .child(&content)
+            .selectable(false)
+            .build()
+    }
+
+    fn activate_row(self: &Rc<Self>, index: usize) {
+        let row = self.rows.borrow().get(index).cloned();
+        match row {
+            Some(Row::Connection(alias)) => self.open(&alias),
+            // Während der Suche ist alles ausgeklappt.
+            Some(Row::Group(group)) if self.search.text().trim().is_empty() => {
+                self.change_settings(&|settings| {
+                    if !settings.collapsed_groups.remove(&group) {
+                        settings.collapsed_groups.insert(group.clone());
+                    }
+                });
+                // Erst nach dem Signal, es betrifft noch die alte Zeile.
+                let app = self.clone();
+                glib::idle_add_local_once(move || {
+                    app.rebuild_list();
+                    if let Some(row) = app.list.row_at_index(index as i32) {
+                        row.grab_focus();
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn open_first_match(self: &Rc<Self>) {
+        let first = self.rows.borrow().iter().find_map(|row| match row {
+            Row::Connection(alias) => Some(alias.clone()),
+            Row::Group(_) => None,
+        });
+        if let Some(alias) = first {
+            self.search.set_text("");
+            self.open(&alias);
+        }
+    }
+
+    /// Ändert die Einstellungen, speichert sie und passt offene Terminals an.
+    fn change_settings(&self, change: &dyn Fn(&mut Settings)) {
+        change(&mut self.settings.borrow_mut());
+        let settings = self.settings.borrow().clone();
+        for session in self.sessions.borrow().iter() {
+            settings.apply(&session.terminal);
+        }
+        if let Err(e) = settings.save(&self.settings_path) {
+            self.show_error("Einstellungen nicht gespeichert", &e);
+        }
+    }
+
+    fn show_settings(self: &Rc<Self>) {
+        let app = self.clone();
+        let current = self.settings.borrow().clone();
+        settings::show(&self.window, &current, move |change| app.change_settings(change));
+    }
+
+    fn ssh_options(&self, alias: &str) -> Vec<String> {
+        let connections = self.connections.borrow();
+        connections
+            .iter()
+            .find(|c| c.host.alias == alias)
+            .map(Connection::ssh_options)
+            .unwrap_or_default()
+    }
+
     fn select_host(&self, alias: &str) {
-        let index = self.hosts.borrow().iter().position(|h| h.alias == alias);
+        let index = self
+            .rows
+            .borrow()
+            .iter()
+            .position(|row| matches!(row, Row::Connection(a) if a == alias));
         let row = index.and_then(|i| self.list.row_at_index(i as i32));
         self.list.select_row(row.as_ref());
     }
@@ -320,17 +533,14 @@ impl App {
 
     /// Klick auf eine Verbindung: zeigt ihren Tab, öffnet einen, falls es noch
     /// keinen gibt, und verbindet neu, falls die Sitzung beendet ist.
-    fn open(self: &Rc<Self>, index: usize) {
-        let Some(alias) = self.hosts.borrow().get(index).map(|h| h.alias.clone()) else {
-            return;
-        };
+    fn open(self: &Rc<Self>, alias: &str) {
         let matches = |s: &Rc<Session>| *s.alias.borrow() == alias;
         let existing = self
             .current()
             .filter(matches)
             .or_else(|| self.sessions.borrow().iter().find(|s| matches(s)).cloned());
         let Some(session) = existing else {
-            self.open_tab(&alias);
+            self.open_tab(alias);
             return;
         };
         if !session.running.get() {
@@ -457,6 +667,7 @@ impl App {
 
     /// Strg+Tab und Strg+Umschalt+Tab wechseln, Strg+Umschalt+T öffnet einen
     /// weiteren Tab der aktuellen Verbindung, Strg+Umschalt+W schließt ihn.
+    /// Strg+Umschalt+F sucht, Strg mit +, - und 0 ändert die Schriftgröße.
     fn add_tab_shortcuts(self: &Rc<Self>) {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -468,10 +679,25 @@ impl App {
             let Some(app) = app.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+            let size = app.settings.borrow().font_size;
+            let new_size = match key {
+                gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => Some(size + 1),
+                gdk::Key::minus | gdk::Key::KP_Subtract => Some(size - 1),
+                gdk::Key::_0 | gdk::Key::KP_0 => Some(settings::DEFAULT_FONT_SIZE),
+                _ => None,
+            };
+            if let Some(size) = new_size {
+                app.change_settings(&|settings| settings.set_font_size(size));
+                return glib::Propagation::Stop;
+            }
+            if shift && key.to_lower() == gdk::Key::f {
+                app.search.grab_focus();
+                return glib::Propagation::Stop;
+            }
             let Some(session) = app.current() else {
                 return glib::Propagation::Proceed;
             };
-            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             match key.to_lower() {
                 gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
                     let count = app.tabs.n_pages();
@@ -498,6 +724,7 @@ impl App {
             .vexpand(true)
             .build();
         add_clipboard_shortcuts(&terminal);
+        self.settings.borrow().apply(&terminal);
         let page = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&terminal)
@@ -596,6 +823,8 @@ impl App {
             command.extend(["-o", "ControlMaster=yes", "-o", "ControlPersist=no"]);
             command.extend(["-o", &control_path]);
         }
+        let options = self.ssh_options(&alias);
+        command.extend(options.iter().map(String::as_str));
         command.extend(["--", &alias]);
 
         let app = Rc::downgrade(self);
@@ -628,6 +857,7 @@ impl App {
         if session.running.get() && session.control_path.exists() {
             return Some(transfer::Target {
                 alias: session.alias.borrow().clone(),
+                options: self.ssh_options(&session.alias.borrow()),
                 control_path: session.control_path.clone(),
             });
         }
@@ -704,7 +934,7 @@ impl App {
     }
 
     /// Dialog zum Anlegen oder, wenn `existing` gesetzt ist, zum Bearbeiten.
-    fn show_host_dialog(self: &Rc<Self>, existing: Option<Host>) {
+    fn show_host_dialog(self: &Rc<Self>, existing: Option<Connection>) {
         let grid = gtk::Grid::builder()
             .row_spacing(10)
             .column_spacing(12)
@@ -725,7 +955,7 @@ impl App {
             grid.attach(&entry, 1, row, 1, 1);
             entry
         };
-        let old = existing.clone().unwrap_or_default();
+        let old = existing.as_ref().map(|c| c.host.clone()).unwrap_or_default();
         let alias = field(0, "Name", "z. B. webserver", Some(&old.alias));
         let hostname = field(1, "Adresse", "Hostname oder IP", old.hostname.as_deref());
         let user = field(2, "Benutzer", "optional", old.user.as_deref());
@@ -738,13 +968,29 @@ impl App {
             .build();
         grid.attach(&browse, 2, 4, 1, 1);
 
+        let old_group = existing.as_ref().map(|c| c.group.as_str());
+        let group = field(5, "Gruppe", "optional, neuer oder vorhandener Name", old_group);
+        if let Some(choose) = self.group_chooser(&group) {
+            grid.attach(&choose, 2, 5, 1, 1);
+        }
+        let own_file = "SSH-Manager";
+        let ssh_file = "~/.ssh/config";
+        // Bei neuen Verbindungen wählbar, sonst nur zur Information.
+        let location = gtk::DropDown::from_strings(&[own_file, ssh_file]);
+        if let Some(connection) = &existing {
+            location.set_selected(u32::from(connection.source == Source::SshConfig));
+            location.set_sensitive(false);
+        }
+        grid.attach(&gtk::Label::builder().label("Speicherort").xalign(1.0).build(), 0, 6, 1, 1);
+        grid.attach(&location, 1, 6, 1, 1);
+
         let error = gtk::Label::builder()
             .wrap(true)
             .xalign(0.0)
             .css_classes(["error"])
             .visible(false)
             .build();
-        grid.attach(&error, 0, 5, 3, 1);
+        grid.attach(&error, 0, 7, 3, 1);
 
         let cancel = gtk::Button::with_label("Abbrechen");
         let save = gtk::Button::builder()
@@ -765,43 +1011,18 @@ impl App {
             .default_widget(&save)
             .build();
 
-        if let Some(host) = &existing {
-            let delete = gtk::Button::builder()
-                .label("Verbindung löschen")
-                .halign(gtk::Align::Start)
-                .css_classes(["destructive-action"])
-                .build();
-            grid.attach(&delete, 0, 6, 3, 1);
-            let app = self.clone();
-            let alias = host.alias.clone();
-            let dialog = dialog.downgrade();
-            let error = error.clone();
-            delete.connect_clicked(move |_| {
-                let Some(dialog) = dialog.upgrade() else { return };
-                let (app, alias, error) = (app.clone(), alias.clone(), error.clone());
-                confirm(
-                    &dialog.clone(),
-                    &format!("Verbindung „{alias}“ löschen?"),
-                    "Der Eintrag wird aus ~/.ssh/config entfernt. SSH-Keys und \
-                     bereits geöffnete Tabs bleiben bestehen.",
-                    "Löschen",
-                    move || match ssh_config::remove(&app.ssh_dir, &alias) {
-                        Ok(()) => {
-                            app.reload();
-                            dialog.close();
-                        }
-                        Err(message) => {
-                            error.set_label(&message);
-                            error.set_visible(true);
-                        }
-                    },
-                );
-            });
+        if let Some(connection) = &existing {
+            let buttons = gtk::Box::builder().spacing(10).build();
+            grid.attach(&buttons, 0, 8, 3, 1);
+            self.add_delete_button(&buttons, connection, &dialog, &error);
+            if connection.source == Source::SshConfig {
+                self.add_adopt_button(&buttons, connection, &dialog, &error);
+            }
         }
         browse.connect_clicked({
             let dialog = dialog.downgrade();
             let identity = identity.clone();
-            let ssh_dir = gio::File::for_path(&self.ssh_dir);
+            let ssh_dir = gio::File::for_path(&self.store.ssh_dir);
             move |_| {
                 let identity = identity.clone();
                 gtk::FileDialog::builder()
@@ -835,12 +1056,19 @@ impl App {
                     Err(_) => Err("Der Port ist ungültig.".to_string()),
                     Ok(port) => app.save_host(
                         existing.as_ref(),
-                        &Host {
-                            alias: text(&alias),
-                            hostname: optional(&hostname),
-                            user: optional(&user),
-                            port,
-                            identity: optional(&identity),
+                        &Connection {
+                            host: Host {
+                                alias: text(&alias),
+                                hostname: optional(&hostname),
+                                user: optional(&user),
+                                port,
+                                identity: optional(&identity),
+                            },
+                            group: text(&group),
+                            source: match location.selected() {
+                                0 => Source::App,
+                                _ => Source::SshConfig,
+                            },
                         },
                     ),
                 };
@@ -857,29 +1085,235 @@ impl App {
         dialog.present();
     }
 
-    fn save_host(self: &Rc<Self>, old: Option<&Host>, host: &Host) -> Result<(), String> {
-        host.validate()?;
-        // Unveränderte Pfade nicht prüfen: Sie können ssh-Platzhalter enthalten.
-        if let Some(identity) = &host.identity
-            && old.and_then(|o| o.identity.as_ref()) != Some(identity)
-        {
-            ssh_config::check_identity(identity, &glib::home_dir())?;
+    /// Knopf mit den vorhandenen Gruppen, sofern es welche gibt.
+    fn group_chooser(&self, entry: &gtk::Entry) -> Option<gtk::MenuButton> {
+        let connections = self.connections.borrow();
+        let groups: Vec<String> = store::grouped(&connections, "")
+            .into_iter()
+            .map(|(group, _)| group.to_string())
+            .filter(|group| !group.is_empty())
+            .collect();
+        if groups.is_empty() {
+            return None;
         }
-        let renamed = old.is_none_or(|o| o.alias != host.alias);
-        let hosts = ssh_config::load(&self.ssh_dir).map_err(|e| e.to_string())?;
-        if renamed && hosts.iter().any(|h| h.alias == host.alias) {
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let popover = gtk::Popover::builder().child(&list).build();
+        for group in groups {
+            let button = gtk::Button::builder()
+                .label(&group)
+                .css_classes(["flat"])
+                .build();
+            let (entry, popover) = (entry.downgrade(), popover.downgrade());
+            button.connect_clicked(move |_| {
+                if let (Some(entry), Some(popover)) = (entry.upgrade(), popover.upgrade()) {
+                    entry.set_text(&group);
+                    popover.popdown();
+                }
+            });
+            list.append(&button);
+        }
+        let button = gtk::MenuButton::builder()
+            .icon_name("pan-down-symbolic")
+            .tooltip_text("Vorhandene Gruppe wählen")
+            .popover(&popover)
+            .build();
+        Some(button)
+    }
+
+    fn add_delete_button(
+        self: &Rc<Self>,
+        buttons: &gtk::Box,
+        connection: &Connection,
+        dialog: &gtk::Window,
+        error: &gtk::Label,
+    ) {
+        let delete = gtk::Button::builder()
+            .label("Verbindung löschen")
+            .css_classes(["destructive-action"])
+            .build();
+        buttons.append(&delete);
+        let alias = &connection.host.alias;
+        let place = match connection.source {
+            Source::App if self.store.in_ssh_config(alias) => {
+                "Der Eintrag wird aus dem SSH-Manager entfernt. Der gleichnamige Eintrag in \
+                 ~/.ssh/config bleibt und erscheint danach wieder in der Liste."
+            }
+            Source::App => "Der Eintrag wird aus dem SSH-Manager entfernt.",
+            Source::SshConfig => "Der Eintrag wird aus ~/.ssh/config entfernt.",
+        };
+        let detail = format!("{place} SSH-Keys und bereits geöffnete Tabs bleiben bestehen.");
+        let message = format!("Verbindung „{alias}“ löschen?");
+        let app = self.clone();
+        let connection = connection.clone();
+        let dialog = dialog.downgrade();
+        let error = error.clone();
+        delete.connect_clicked(move |_| {
+            let Some(dialog) = dialog.upgrade() else { return };
+            let (app, connection, error) = (app.clone(), connection.clone(), error.clone());
+            confirm(&dialog.clone(), &message, &detail, "Löschen", move || {
+                app.finish_dialog(app.store.remove(&connection), &dialog, &error);
+            });
+        });
+    }
+
+    /// Kopiert einen Eintrag aus `~/.ssh/config` in den eigenen Speicher.
+    fn add_adopt_button(
+        self: &Rc<Self>,
+        buttons: &gtk::Box,
+        connection: &Connection,
+        dialog: &gtk::Window,
+        error: &gtk::Label,
+    ) {
+        let adopt = gtk::Button::builder()
+            .label("In SSH-Manager übernehmen")
+            .tooltip_text("Kopiert die Verbindung, ~/.ssh/config bleibt unverändert")
+            .build();
+        buttons.append(&adopt);
+        let app = self.clone();
+        let mut own = connection.clone();
+        own.source = Source::App;
+        own.host.hostname.get_or_insert(own.host.alias.clone());
+        let dialog = dialog.downgrade();
+        let error = error.clone();
+        adopt.connect_clicked(move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                app.finish_dialog(app.store.add(&own), &dialog, &error);
+            }
+        });
+    }
+
+    fn finish_dialog(
+        self: &Rc<Self>,
+        result: Result<(), String>,
+        dialog: &gtk::Window,
+        error: &gtk::Label,
+    ) {
+        match result {
+            Ok(()) => {
+                self.reload();
+                dialog.close();
+            }
+            Err(message) => {
+                error.set_label(&message);
+                error.set_visible(true);
+            }
+        }
+    }
+
+    fn save_host(
+        self: &Rc<Self>,
+        old: Option<&Connection>,
+        new: &Connection,
+    ) -> Result<(), String> {
+        let host = &new.host;
+        let old_host = old.map(|o| &o.host);
+        // Unverändertes nicht prüfen: Einträge aus `~/.ssh/config` dürfen mehr,
+        // etwa Platzhalter im Schlüsselpfad oder eine fehlende Adresse.
+        if old_host != Some(host) {
+            host.validate()?;
+            if let Some(identity) = &host.identity
+                && old_host.and_then(|o| o.identity.as_ref()) != Some(identity)
+            {
+                ssh_config::check_identity(identity, &glib::home_dir())?;
+            }
+        }
+        check_group(&new.group)?;
+        let renamed = old_host.is_none_or(|o| o.alias != host.alias);
+        let (connections, _) = self.store.load();
+        if renamed && connections.iter().any(|c| c.host.alias == host.alias) {
             return Err(format!("„{}“ gibt es bereits.", host.alias));
         }
         match old {
             Some(old) => {
-                ssh_config::update(&self.ssh_dir, old, host)?;
-                self.rename_sessions(&old.alias, &host.alias);
+                self.store.update(old, new)?;
+                self.rename_sessions(&old.host.alias, &host.alias);
             }
-            None => ssh_config::add(&self.ssh_dir, host)?,
+            None => self.store.add(new)?,
         }
         self.reload();
         Ok(())
     }
+
+    fn show_group_dialog(self: &Rc<Self>, group: &str) {
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .margin_top(18)
+            .margin_bottom(18)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+        let entry = gtk::Entry::builder()
+            .text(group)
+            .activates_default(true)
+            .build();
+        let error = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["error"])
+            .visible(false)
+            .build();
+        let dissolve = gtk::Button::builder()
+            .label("Gruppe auflösen")
+            .tooltip_text("Die Verbindungen bleiben erhalten")
+            .halign(gtk::Align::Start)
+            .build();
+        content.append(&entry);
+        content.append(&error);
+        content.append(&dissolve);
+        let save = gtk::Button::builder()
+            .label("Speichern")
+            .css_classes(["suggested-action"])
+            .build();
+        let header = gtk::HeaderBar::new();
+        header.pack_end(&save);
+        let dialog = gtk::Window::builder()
+            .title("Gruppe umbenennen")
+            .transient_for(&self.window)
+            .modal(true)
+            .default_width(380)
+            .titlebar(&header)
+            .child(&content)
+            .default_widget(&save)
+            .build();
+
+        let rename = {
+            let app = self.clone();
+            let old = group.to_string();
+            let dialog = dialog.downgrade();
+            move |new: &str| {
+                let Some(dialog) = dialog.upgrade() else { return };
+                let result = check_group(new).and_then(|()| app.store.rename_group(&old, new));
+                if result.is_ok() {
+                    app.change_settings(&|settings| {
+                        let collapsed = settings.collapsed_groups.remove(&old);
+                        if collapsed && !new.is_empty() {
+                            settings.collapsed_groups.insert(new.to_string());
+                        }
+                    });
+                }
+                app.finish_dialog(result, &dialog, &error);
+            }
+        };
+        save.connect_clicked({
+            let rename = rename.clone();
+            move |_| {
+                let new = entry.text().trim().to_string();
+                if !new.is_empty() {
+                    rename(&new);
+                }
+            }
+        });
+        dissolve.connect_clicked(move |_| rename(""));
+        dialog.present();
+    }
+}
+
+fn check_group(name: &str) -> Result<(), String> {
+    if name.contains(char::is_control) {
+        return Err("Der Gruppenname enthält nicht erlaubte Zeichen.".into());
+    }
+    Ok(())
 }
 
 /// Rückfrage vor einer Aktion. Enter und Escape brechen ab.
