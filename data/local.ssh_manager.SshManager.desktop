@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=SSH-Manager
+GenericName=SSH Client
+GenericName[de]=SSH-Client
+Comment=Manage SSH connections with terminal tabs
+Comment[de]=SSH-Verbindungen verwalten, mit Terminal in Tabs
+Exec=ssh-manager
+Icon=local.ssh_manager.SshManager
+Terminal=false
+Categories=Network;RemoteAccess;GTK;
+Keywords=ssh;scp;terminal;server;remote;
+StartupNotify=true
+StartupWMClass=local.ssh_manager.SshManager

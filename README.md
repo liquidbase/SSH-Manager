@@ -38,10 +38,20 @@ Unter Arch ist `rust` nicht nötig, wenn du bereits `rustup` verwendest. Für De
 ```sh
 git clone https://github.com/liquidbase/SSH-Manager.git
 cd SSH-Manager
-cargo install --locked --path .
+./install.sh
 ```
 
-Das Programm liegt danach unter `~/.cargo/bin/ssh-manager`. Zum Ausprobieren ohne Installation genügt `cargo run --release`.
+Das Programm liegt danach unter `~/.cargo/bin/ssh-manager` und erscheint mit Symbol im Startmenü. Root-Rechte sind nicht nötig. Zum Aktualisieren `git pull` und danach erneut `./install.sh` ausführen. Zum Ausprobieren ohne Installation genügt `cargo run --release`.
+
+Zum Entfernen:
+
+```sh
+cargo uninstall ssh-manager
+rm ~/.local/share/applications/local.ssh_manager.SshManager.desktop
+rm ~/.local/share/icons/hicolor/512x512/apps/local.ssh_manager.SshManager.png
+```
+
+Deine Verbindungen in `~/.config/ssh-manager` bleiben dabei erhalten.
 
 ## Bedienung
 
